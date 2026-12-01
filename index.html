@@ -1900,27 +1900,29 @@ function nearestInfo(ll, acc) {
     `<br><span class="loc-k">${n} SWR service${n === 1 ? '' : 's'} call there · your position ±${acc} m</span>`);
 }
 
-function widths() {
-  const z = map.getZoom();
-  return z < 9 ? {solid: 2.4, dbl: 4.4, inner: 1.3} : z < 11 ? {solid: 3.4, dbl: 6, inner: 1.9} : z < 13 ? {solid: 4.6, dbl: 8, inner: 2.5} : {solid: 6, dbl: 10, inner: 3};
-}
+const W = {solid: 3, dbl: 5, inner: 1.6};             // line widths in screen pixels, the same at every zoom
+function widths() { return W; }
 function styleOf(s, part, fb) {
-  const w = widths(), op = focused && focused !== s.id ? 0.12 : 1, up = focused === s.id ? 1.6 : 0;
+  const w = widths(), op = focused && focused !== s.id ? 0.12 : 1, up = focused === s.id ? 1 : 0;
   let st;
-  if (part === 'inner') st = {color: '#fff', weight: w.inner + (up ? 0.6 : 0), opacity: op};
+  if (part === 'inner') st = {color: '#fff', weight: w.inner, opacity: op};
   else if (s.style === 'double') st = {color: s.color, weight: w.dbl + up, opacity: op, lineCap: 'butt'};
   else st = {color: s.color, weight: w.solid + up, opacity: op, dashArray: s.style === 'dashed' ? '8 7' : null};
   if (fb && part === 'main') Object.assign(st, {color: '#7b8794', dashArray: '3 7'});
   if (fb && part === 'inner') st.opacity = 0;
   return st;
 }
-function stnSize(major) {                         // station circles grow with the zoom, so zoomed-out lines are not buried under them
-  const z = map ? map.getZoom() : 8;
-  if (z < 8) return major ? {r: 2.4, w: 1} : {r: 1.3, w: 0.8};
-  if (z < 9.5) return major ? {r: 3, w: 1.1} : {r: 1.8, w: 0.9};
-  if (z < 11) return major ? {r: 3.8, w: 1.3} : {r: 2.6, w: 1.1};
-  if (z < 13) return major ? {r: 4.8, w: 1.5} : {r: 3.4, w: 1.4};
-  return major ? {r: 5.8, w: 1.7} : {r: 4.2, w: 1.6};
+function stnSize(major) {                         // fixed screen size at every zoom (no growing or shrinking)
+  return major ? {r: 4.5, w: 1.8} : {r: 3.2, w: 1.4};
+}
+const MINOR_FROM = 10;                               // small stations appear from this zoom, so the zoomed-out map stays clear
+let STN_MAJOR = null, STN_MINOR = null, MINOR_ON = false;
+function stationLevels() {
+  if (!STN_MINOR) return;
+  const on = map.getZoom() >= MINOR_FROM;
+  if (on === MINOR_ON) return;
+  MINOR_ON = on;
+  if (on) STN_MINOR.addTo(map); else map.removeLayer(STN_MINOR);
 }
 function restyle() {
   for (const s of SERVICES) for (const [ln, part] of s.lines || []) ln.setStyle(styleOf(s, part, ln.options.fb));
@@ -1936,6 +1938,7 @@ function onZoom() {
   const z = map.getZoom(), c = map.getContainer();
   c.classList.toggle('zl10', z < 10);
   c.classList.toggle('zl12', z < 12);
+  stationLevels();
   restyle();
 }
 
@@ -1964,15 +1967,16 @@ function drawServices() {
 
 function drawStations() {
   STNM = {};
-  const layer = L.layerGroup().addTo(map);
+  STN_MAJOR = L.layerGroup().addTo(map); STN_MINOR = L.layerGroup(); MINOR_ON = false;
   for (const [crs, set] of SERVED) {
     const p = POS[crs]; if (!p) continue;
     const major = MAJOR.includes(crs) || set.size >= 5;
     const sz = stnSize(major), m = L.circleMarker([p.lat, p.lon], {renderer: canvas, radius: sz.r, color: '#14202e', weight: sz.w, fillColor: '#fff', fillOpacity: 1, major});
     m.bindTooltip(STN[crs].n, {permanent: true, direction: 'right', offset: [6, 0], className: 'stn-label ' + (major ? 'lbl-major' : 'lbl-minor')});
     m.on('click', () => openStation(crs));
-    layer.addLayer(m); STNM[crs] = m;
+    (major ? STN_MAJOR : STN_MINOR).addLayer(m); STNM[crs] = m;
   }
+  stationLevels();
 }
 
 function legPopup(ll, key) {
