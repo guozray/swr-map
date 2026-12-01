@@ -1,0 +1,21 @@
+{
+ "name": "SWR Service Network Map",
+ "short_name": "SWR Map",
+ "start_url": "./",
+ "scope": "./",
+ "display": "standalone",
+ "background_color": "#eef2f6",
+ "theme_color": "#0e1d2f",
+ "icons": [
+  {
+   "src": "icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png"
+  },
+  {
+   "src": "icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png"
+  }
+ ]
+}
