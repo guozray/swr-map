@@ -805,7 +805,7 @@ function renderFrame(ops, fr, ctx) {
   if (isView && base.land) land = {ok: true, rings: [], landShare: 1, view: true};
   if (land.ok && (land.landShare < 0.12 || land.landShare > 1.0001)) land = {ok: false, why: 'implausible land share ' + land.landShare.toFixed(2)};
   ctx.notes.push(land.ok ? null : `Coastline fill skipped on the ${fr.kind} map (${land.why}); coast drawn as a line.`);
-  if (!land.view) layer(ops, 'Land and sea', () => {
+  if (!land.view && !ctx.noBase) layer(ops, 'Land and sea', () => {          // noBase: drawn over someone else's map tiles
     const allLand = !land.ok || (!land.rings.length && land.landShare === 1);
     ops.add(`${hex3(allLand ? COL.land : COL.sea)} rg ${n2(rect[0])} ${n2(rect[1])} ${n2(fr.w)} ${n2(fr.h)} re f\n`);
     if (land.ok && land.rings.length) { ops.add(`${hex3(COL.land)} rg\n`); for (const r of land.rings) pathXY(ops, r, true); ops.add('f\n'); }
@@ -901,15 +901,24 @@ function renderFrame(ops, fr, ctx) {
   const RV = [R6[0] - 40, R6[1] - 40, R6[2] + 40, R6[3] + 40], vis = isView ? (p => clipLine(p, RV)) : (p => [p]);
   layer(ops, 'SWR services', () => {
     const order = S.map((s, i) => i).sort((a, b) => ({outer: 0, iow: 1, sub: 2}[S[a].cat] - {outer: 0, iow: 1, sub: 2}[S[b].cat]));
+    if (isView && sty.casing > 0) for (const si of order) {   // on screen, zoomed in: a white casing under every line, so lines side by side read as separate thin strokes
+      const parts = bySvc[si]; if (!parts.length && !curves[si].length) continue;
+      if (ctx.hidden && ctx.hidden.has(si)) continue;
+      const dim = ctx.focus != null && ctx.focus !== si; if (dim) ops.add('%op 0.13\n');
+      ops.add(`q 1 1 1 RG ${n2(sty.casing)} w 1 J 1 j\n`);
+      for (const p0 of parts) for (const p of vis(p0)) pathXY(ops, p);
+      for (const c of curves[si]) ops.add(`${n2(c[0])} ${n2(c[1])} m ${c.slice(2).map(n2).join(' ')} c\n`);
+      ops.add('S Q\n'); if (dim) ops.add('%op 1\n');
+    }
     for (const si of order) {
       const s = S[si], parts = bySvc[si]; if (!parts.length && !curves[si].length) continue;
       if (ctx.hidden && ctx.hidden.has(si)) continue;
       const dim = ctx.focus != null && ctx.focus !== si; if (dim) ops.add('%op 0.13\n');
-      const dash = s.cat === 'iow' ? [sty.line * 3, sty.line * 1.6] : null;
+      const dash = s.cat === 'iow' && !sty.solid ? [sty.line * 3, sty.line * 1.6] : null;
       ops.add(`q ${hex3(s.color)} RG ${n2(sty.line)} w ${dash ? '0 J [' + dash.map(n2).join(' ') + '] 0 d' : '1 J'} 1 j\n`);
       const draw = () => { for (const p0 of parts) for (const p of vis(p0)) pathXY(ops, p); for (const c of curves[si]) ops.add(`${n2(c[0])} ${n2(c[1])} m ${c.slice(2).map(n2).join(' ')} c\n`); };
       draw(); ops.add('S Q\n');
-      if (s.cat === 'outer') { ops.add(`q 1 1 1 RG ${n2(sty.inner)} w 1 J 1 j\n`); draw(); ops.add('S Q\n'); }
+      if (s.cat === 'outer' && sty.inner > 0) { ops.add(`q 1 1 1 RG ${n2(sty.inner)} w 1 J 1 j\n`); draw(); ops.add('S Q\n'); }
       if (dim) ops.add('%op 1\n');
     }
     stroke(isView ? fbLines.flatMap(vis) : fbLines, COL.fb, sty.line, [sty.line * 2.5, sty.line * 2]);
@@ -959,6 +968,7 @@ function renderFrame(ops, fr, ctx) {
   for (const [crs, a] of Object.entries(net.anchors)) {
     const x = px(a.x), y = py(a.y); if (x < rect[0] - 2 || x > rect[2] + 2 || y < rect[1] - 2 || y > rect[3] + 2) continue;
     const served = servedBy[crs] && servedBy[crs].size, major = served && (MAJOR.includes(crs) || servedBy[crs].size >= 6);
+    if (isView && sty.majorOnly && !major && !(ctx.focus != null && servedBy[crs] && servedBy[crs].has(ctx.focus))) continue;   // zoomed out: big stations only
     const bw = a.k * sty.spacing / 2 + sty.mPad;
     const r = !served ? sty.mMin * 0.75 : isView && ctx.focus != null ? (major ? sty.mMajor : sty.mMin) * 1.1 : Math.max(major ? sty.mMajor : sty.mMin, bw);
     const rl = isView && ctx.selCrs === crs ? r + 6 : r;
@@ -1728,7 +1738,7 @@ function snapshotData() {                            // compact built-in snapsho
 const dateGB = t => new Date(t).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric'});
 
 /* ---------- map ---------- */
-let map, canvas, POS = {}, LEGS = new Map(), GEO = {}, STNM = {}, focused = null, DATA = null;
+let map, canvas, POS = {}, LEGS = new Map(), GEO = {}, focused = null, DATA = null;
 const hidden = new Set();
 
 function initMap() {
@@ -1900,101 +1910,190 @@ function nearestInfo(ll, acc) {
     `<br><span class="loc-k">${n} SWR service${n === 1 ? '' : 's'} call there · your position ±${acc} m</span>`);
 }
 
-const W = {solid: 3, dbl: 5, inner: 1.6};             // line widths in screen pixels, the same at every zoom
-function widths() { return W; }
-function styleOf(s, part, fb) {
-  const w = widths(), op = focused && focused !== s.id ? 0.12 : 1, up = focused === s.id ? 1 : 0;
-  let st;
-  if (part === 'inner') st = {color: '#fff', weight: w.inner, opacity: op};
-  else if (s.style === 'double') st = {color: s.color, weight: w.dbl + up, opacity: op, lineCap: 'butt'};
-  else st = {color: s.color, weight: w.solid + up, opacity: op, dashArray: s.style === 'dashed' ? '8 7' : null};
-  if (fb && part === 'main') Object.assign(st, {color: '#7b8794', dashArray: '3 7'});
-  if (fb && part === 'inner') st.opacity = 0;
-  return st;
+/* ---------- the network, drawn like ink on the map ----------
+   Every service is a thin solid line; services sharing track run side by side; stations are white dots.
+   Sizes are real-world metres, so they keep the same proportion to the map at every zoom (with a hairline minimum
+   so nothing disappears when zoomed far out). Drawn with the same renderer as the PDF, onto a canvas above the tiles. */
+const R_EARTH = 6378137, MERC_W = 2 * Math.PI * R_EARTH;
+const merc = (lat, lon) => { const f = Math.max(-85, Math.min(85, lat)) * RAD; return [R_EARTH * lon * RAD, R_EARTH * Math.log(Math.tan(Math.PI / 4 + f / 2))]; };
+const BUNDLE_M = 60;                                  // all services side by side: about twice the width of a motorway
+const DOT_M = 50;                                     // station dot radius: about the BFI IMAX roundabout by Waterloo (~100 m across)
+const EMPTY_BASE = {coast: [], parks: [], rivers: [], motorway: [], trunk: [], rail: [], places: []};
+let NET = null, NETIN = null, NETRES = null, NETLAYER = null, KMAX = 1;
+function netStyle() {
+  const z = map.getZoom(), gpp = MERC_W / (256 * Math.pow(2, z)) * Math.cos(map.getCenter().lat * RAD);   // ground metres per pixel
+  const sp = BUNDLE_M / KMAX / gpp, dot = Math.max(z >= 12 ? 3 : 2.5, DOT_M / gpp);
+  const gap = Math.min(1, Math.max(0, (sp - 1.2) / 1.2)) * 0.3;   // zoomed in: a hairline white gap between neighbouring lines, as Apple Maps draws parallel lines
+  return {line: Math.max(1.2, sp * (1 - gap)), spacing: sp, casing: gap > 0 ? sp : 0, inner: 0, centre: 0, solid: true, majorOnly: z < 11,
+    mMin: dot, mMajor: dot, mPad: 0, mStroke: Math.max(1, Math.min(4, dot * 0.16)), mStrokeMajor: Math.max(1.3, Math.min(5, dot * 0.2)),
+    name: 12, nameMajor: 12.5, code: 0, halo: 3, ring: 5, labels: z < 10 ? 'major' : 'all',
+    place: {city: 0, town: 0, suburb: 0, village: 0}, park: 0, river: 0, motorway: 0, trunk: 0, rail: 0, coast: 0, grat: 1, gratLabel: 0, simplify: 0.3};
 }
-function stnSize(major) {                         // fixed screen size at every zoom (no growing or shrinking)
-  return major ? {r: 4.5, w: 1.8} : {r: 3.2, w: 1.4};
+const NetLayer = L.Layer.extend({
+  onAdd(m) {
+    const pane = m.getPane('net') || m.createPane('net');
+    pane.style.zIndex = 450; pane.style.pointerEvents = 'none';
+    this._c = L.DomUtil.create('canvas', 'net-canvas', pane);
+    this._c.style.position = 'absolute'; this._c.style.left = '0'; this._c.style.top = '0'; this._c.style.transformOrigin = '0 0';
+    m.on('moveend zoomend resize', this.draw, this);
+    if (m.options.zoomAnimation && L.Browser.any3d) m.on('zoomanim', this._anim, this);
+    this.draw();
+  },
+  onRemove(m) { L.DomUtil.remove(this._c); m.off('moveend zoomend resize', this.draw, this); m.off('zoomanim', this._anim, this); },
+  _anim(e) {                                          // during Leaflet's zoom animation, scale the last drawing like the tiles
+    if (!this._b) return;
+    const m = this._map;
+    L.DomUtil.setTransform(this._c, m._latLngBoundsToNewLayerBounds(this._b, e.zoom, e.center).min, m.getZoomScale(e.zoom));
+  },
+  draw() { cancelAnimationFrame(this._raf); this._raf = requestAnimationFrame(() => renderNet(this)); }
+});
+function renderNet(layer) {
+  const m = map, size = m.getSize(); if (!NET || !size.x || !size.y || !layer._c) return;
+  const px0 = Math.round(size.x * 0.25), py0 = Math.round(size.y * 0.25), W = size.x + 2 * px0, H = size.y + 2 * py0;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5), c = layer._c, tl = L.point(-px0, -py0);
+  L.DomUtil.setPosition(c, m.containerPointToLayerPoint(tl));
+  const tlLL = m.containerPointToLatLng(tl);
+  layer._b = L.latLngBounds(tlLL, m.containerPointToLatLng(tl.add([W, H])));
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); c.style.width = W + 'px'; c.style.height = H + 'px'; }
+  const mpp = MERC_W / (256 * Math.pow(2, m.getZoom())), p = merc(tlLL.lat, tlLL.lng), E0 = p[0], N0 = p[1] - H * mpp;
+  const fr = {kind: 'view', x: 0, y: 0, w: W, h: H, mpp, E0, N0, ext: [E0, N0, E0 + W * mpp, N0 + H * mpp], scale: 0};
+  const sty = netStyle(), ops = new SWRPDF.Ops(), fi = focused ? SERVICES.findIndex(s => s.id === focused) : -1;
+  const ctx = {net: NET, base: EMPTY_BASE, input: NETIN, tm: null, sty, notes: [], noBase: true, focus: fi >= 0 ? fi : null,
+    hidden: new Set(SERVICES.map((s, i) => hidden.has(s.id) ? i : -1).filter(i => i >= 0)), frameObstacles: netObstacles(px0, py0, H)};
+  NETRES = SWRPDF.renderFrame(ops, fr, ctx);
+  Object.assign(NETRES, {sty, pad: [px0, py0], H});
+  paintOps(c, ops.str(), H, dpr);
 }
-const MINOR_FROM = 10;                               // small stations appear from this zoom, so the zoomed-out map stays clear
-let STN_MAJOR = null, STN_MINOR = null, MINOR_ON = false;
-function stationLevels() {
-  if (!STN_MINOR) return;
-  const on = map.getZoom() >= MINOR_FROM;
-  if (on === MINOR_ON) return;
-  MINOR_ON = on;
-  if (on) STN_MINOR.addTo(map); else map.removeLayer(STN_MINOR);
-}
-function restyle() {
-  for (const s of SERVICES) for (const [ln, part] of s.lines || []) ln.setStyle(styleOf(s, part, ln.options.fb));
-  for (const [crs, m] of Object.entries(STNM)) {
-    const on = !focused || (SERVED.get(crs) || new Set()).has(focused), sz = stnSize(m.options.major);
-    m.setRadius(sz.r);
-    m.setStyle({opacity: on ? 1 : 0.25, fillOpacity: on ? 1 : 0.25, weight: sz.w});
-    const el = m.getTooltip() && m.getTooltip().getElement();
-    if (el) el.classList.toggle('dim', !on);
+function netObstacles(px0, py0, H) {                  // map controls, so labels keep clear of them
+  const mr = map.getContainer().getBoundingClientRect(), out = [];
+  for (const el of map.getContainer().querySelectorAll('.leaflet-control')) {
+    const r = el.getBoundingClientRect(); if (!r.width) continue;
+    out.push([r.left - mr.left + px0 - 4, H - (r.bottom - mr.top + py0) - 4, r.right - mr.left + px0 + 4, H - (r.top - mr.top + py0) + 4]);
   }
+  return out;
 }
-function onZoom() {
-  const z = map.getZoom(), c = map.getContainer();
-  c.classList.toggle('zl10', z < 10);
-  c.classList.toggle('zl12', z < 12);
-  stationLevels();
-  restyle();
+/* PDF content stream -> canvas (the renderer writes PDF drawing operators; this plays them back) */
+const CP_INV = (() => { const o = {}; for (const [cp, b] of Object.entries(SWRPDF.CP1252)) o[b] = String.fromCharCode(+cp); return o; })();
+function pdfStr(t) { let o = ''; for (let i = 1; i < t.length - 1; i++) { let c = t.charCodeAt(i); if (c === 92) c = t.charCodeAt(++i); o += c >= 128 && c < 160 ? (CP_INV[c] || '?') : String.fromCharCode(c); } return o; }
+const CAPS = ['butt', 'round', 'square'], JOINS = ['miter', 'round', 'bevel'], RGBC = new Map();
+const rgbOf = (r, gg, b) => { const k = r + ' ' + gg + ' ' + b; let v = RGBC.get(k); if (!v) RGBC.set(k, v = `rgb(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)})`); return v; };
+const NET_FONT = 'Helvetica, Arial, "Liberation Sans", Arimo, sans-serif';
+function paintOps(cv, str, H, dpr) {
+  const g = cv.getContext('2d'), up = () => g.setTransform(dpr, 0, 0, -dpr, 0, H * dpr);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, cv.width, cv.height);
+  up(); g.beginPath(); g.setLineDash([]); g.lineCap = 'butt'; g.lineJoin = 'miter'; g.lineWidth = 1;
+  const re = /\((?:\\.|[^\\)])*\)|\[[^\]]*\]|%[^\n]*|[^\s()[\]%]+/g, a = [];
+  let mt, clip = false, font = '/F1', size = 10, fkey = '', tr = 0, tx = 0, ty = 0;
+  while ((mt = re.exec(str))) {
+    const t = mt[0], c = t.charCodeAt(0);
+    if ((c >= 48 && c <= 57) || c === 45 || c === 46) { a.push(+t); continue; }
+    if (c === 40 || c === 47) { a.push(t); continue; }
+    if (c === 91) { const q = t.slice(1, -1).trim(); a.push(q ? q.split(/\s+/).map(Number) : []); continue; }
+    if (c === 37) { if (t.startsWith('%op')) g.globalAlpha = +t.slice(3); continue; }
+    switch (t) {
+      case 'q': g.save(); break;
+      case 'Q': g.restore(); fkey = ''; break;
+      case 'm': g.moveTo(a[0], a[1]); break;
+      case 'l': g.lineTo(a[0], a[1]); break;
+      case 'c': g.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+      case 'h': g.closePath(); break;
+      case 're': g.rect(a[0], a[1], a[2], a[3]); break;
+      case 'W': clip = true; break;
+      case 'n': if (clip) { g.clip(); clip = false; } g.beginPath(); break;
+      case 'S': g.stroke(); g.beginPath(); break;
+      case 'f': g.fill(); g.beginPath(); break;
+      case 'f*': g.fill('evenodd'); g.beginPath(); break;
+      case 'B': g.fill(); g.stroke(); g.beginPath(); break;
+      case 'RG': g.strokeStyle = rgbOf(a[0], a[1], a[2]); break;
+      case 'rg': g.fillStyle = rgbOf(a[0], a[1], a[2]); break;
+      case 'w': g.lineWidth = a[0]; break;
+      case 'J': g.lineCap = CAPS[a[0]] || 'butt'; break;
+      case 'j': g.lineJoin = JOINS[a[0]] || 'miter'; break;
+      case 'd': g.setLineDash(a[0] || []); g.lineDashOffset = a[1] || 0; break;
+      case 'Tf': font = a[0]; size = a[1]; break;
+      case 'Tr': tr = a[0]; break;
+      case 'Tm': tx = a[4]; ty = a[5]; break;
+      case 'Tj': {
+        const k = font + size;
+        if (k !== fkey) { g.font = (font === '/F3' ? 'italic ' : '') + (font === '/F2' ? 'bold ' : '') + size + 'px ' + NET_FONT; fkey = k; }
+        g.setTransform(dpr, 0, 0, dpr, tx * dpr, (H - ty) * dpr);
+        if (tr === 1) g.strokeText(pdfStr(a[0]), 0, 0); else g.fillText(pdfStr(a[0]), 0, 0);
+        break;
+      }
+      case 'ET': up(); break;
+    }
+    a.length = 0;
+  }
+  g.globalAlpha = 1;
 }
+function segDist(px, py, x0, y0, x1, y1) {
+  const dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy, t = l ? Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / l)) : 0;
+  return Math.hypot(px - x0 - t * dx, py - y0 - t * dy);
+}
+function netHit(cp, touch) {                          // container point -> station or track section under it
+  const r = NETRES; if (!r) return null;
+  const X = cp.x + r.pad[0], Y = r.H - (cp.y + r.pad[1]), tol = touch ? 12 : 6;
+  let best = null, bd = Infinity;
+  for (const mk of r.marks) { const d = Math.hypot(mk.x - X, mk.y - Y) - mk.r; if (d < bd) { bd = d; best = mk; } }
+  if (best && bd <= tol) return {type: 'station', crs: best.crs};
+  for (const lb of r.labels || []) { const b = lb.box; if (X >= b[0] - 2 && X <= b[2] + 2 && Y >= b[1] - 2 && Y <= b[3] + 2) return {type: 'station', crs: lb.crs}; }
+  let bc = null; bd = Infinity;
+  for (const ch of r.chains) {
+    const hw = ch.svcs.length * r.sty.spacing / 2 + r.sty.line / 2 + tol, xy = ch.xy;
+    for (let i = 2; i < xy.length; i += 2) { const d = segDist(X, Y, xy[i - 2], xy[i - 1], xy[i], xy[i + 1]) - hw; if (d < bd) { bd = d; bc = ch; } }
+  }
+  return bc && bd <= 0 ? {type: 'chain', id: bc.id} : null;
+}
+function nearestCrs(x, y) {
+  let best = null, bd = 1500 * 1.6;                  // Mercator metres (~1.5 km on the ground here)
+  for (const [crs, a] of Object.entries(NET.anchors)) { const d = Math.hypot(a.x - x, a.y - y); if (d < bd) { bd = d; best = crs; } }
+  return best;
+}
+function chainPopup(id, ll) {
+  const ch = NET.chains[id]; if (!ch) return;
+  const ends = [ch.nodes[0], ch.nodes[ch.nodes.length - 1]].map(u => nearestCrs(NET.X[u], NET.Y[u]));
+  let len = 0; for (let i = 1; i < ch.nodes.length; i++) { const a = ch.nodes[i - 1], b = ch.nodes[i]; len += hav(NETIN.tn[2 * a], NETIN.tn[2 * a + 1], NETIN.tn[2 * b], NETIN.tn[2 * b + 1]); }
+  const svcs = ch.order.map(i => SERVICES[i]);
+  L.popup({maxWidth: 320}).setLatLng(ll).setContent(
+    `<div class="popup"><h3>${ends[0] && ends[1] && ends[0] !== ends[1] ? esc(STN[ends[0]].n) + ' – ' + esc(STN[ends[1]].n) : 'Track section'}</h3>` +
+    `<p class="meta">About ${(len / 1000).toFixed(1)} km · ${svcs.length} service${svcs.length === 1 ? '' : 's'} side by side, left to right looking away from London</p>` +
+    svcs.map(chip).join('') + '</div>').openOn(map);
+}
+function buildNet() {
+  NETIN = pdfInput(); NET = SWRPDF.buildNetwork(NETIN, merc);
+  KMAX = Math.max(1, ...NET.chains.filter(c => !c.fb).map(c => c.order.length));
+  if (!NETLAYER) {
+    NETLAYER = new NetLayer().addTo(map);
+    map.on('click', e => {
+      const h = netHit(e.containerPoint, ui.touch); if (!h) return;
+      if (h.type === 'station') openStation(h.crs); else chainPopup(h.id, e.latlng);
+    });
+    let hov = 0;
+    map.on('mousemove', e => { if (hov) return; hov = requestAnimationFrame(() => { hov = 0; map.getContainer().style.cursor = netHit(e.containerPoint) ? 'pointer' : ''; }); });
+    map.getContainer().addEventListener('pointerdown', e => { ui.touch = e.pointerType === 'touch'; }, true);
+  } else NETLAYER.draw();
+}
+function restyle() { if (NETLAYER) NETLAYER.draw(); }
+function onZoom() { restyle(); }
 
 function chip(s) { return `<span class="chip" data-svc="${esc(s.id)}" style="--c:${esc(s.color)}"><i></i>${esc(s.name)}</span>`; }
 
-function drawServices() {
-  const order = [...SERVICES.filter(s => s.cat === 'outer'), ...SERVICES.filter(s => s.cat === 'sub'), ...SERVICES.filter(s => s.cat === 'iow')];
-  for (const s of order) {
-    const grp = L.layerGroup(); s.layer = grp; s.lines = []; s.bounds = L.latLngBounds([]); s.km = 0;
-    for (const chain of s.chains) for (const c of chain) {
-      const leg = GEO[c.key]; if (!leg) continue;
-      const pts = c.rev ? leg.g.slice().reverse() : leg.g;
-      const main = L.polyline(pts, Object.assign({renderer: canvas, fb: !!leg.f}, styleOf(s, 'main', leg.f)));
-      main.on('click', e => legPopup(e.latlng, c.key));
-      grp.addLayer(main); s.lines.push([main, 'main']);
-      if (s.style === 'double') {
-        const inner = L.polyline(pts, Object.assign({renderer: canvas, interactive: false, fb: !!leg.f}, styleOf(s, 'inner', leg.f)));
-        grp.addLayer(inner); s.lines.push([inner, 'inner']);
-      }
-      for (const p of pts) s.bounds.extend(p);
-      s.km += leg.len || 0;
-    }
-    if (!hidden.has(s.id)) grp.addTo(map);
+function drawServices() {                            // extent and length of each service, for focusing it
+  for (const s of SERVICES) {
+    s.bounds = L.latLngBounds([]); s.km = 0;
+    for (const chain of s.chains) for (const c of chain) { const leg = GEO[c.key]; if (!leg) continue; for (const p of leg.g) s.bounds.extend(p); s.km += leg.len || 0; }
   }
-}
-
-function drawStations() {
-  STNM = {};
-  STN_MAJOR = L.layerGroup().addTo(map); STN_MINOR = L.layerGroup(); MINOR_ON = false;
-  for (const [crs, set] of SERVED) {
-    const p = POS[crs]; if (!p) continue;
-    const major = MAJOR.includes(crs) || set.size >= 5;
-    const sz = stnSize(major), m = L.circleMarker([p.lat, p.lon], {renderer: canvas, radius: sz.r, color: '#14202e', weight: sz.w, fillColor: '#fff', fillOpacity: 1, major});
-    m.bindTooltip(STN[crs].n, {permanent: true, direction: 'right', offset: [6, 0], className: 'stn-label ' + (major ? 'lbl-major' : 'lbl-minor')});
-    m.on('click', () => openStation(crs));
-    (major ? STN_MAJOR : STN_MINOR).addLayer(m); STNM[crs] = m;
-  }
-  stationLevels();
-}
-
-function legPopup(ll, key) {
-  const l = LEGS.get(key); if (!l) return;
-  const svcs = [...l.svc].map(id => SVC[id]), leg = GEO[key];
-  L.popup({maxWidth: 320}).setLatLng(ll).setContent(
-    `<div class="popup"><h3>${esc(STN[l.a].n)} – ${esc(STN[l.b].n)}</h3>` +
-    `<p class="meta">Segment length about ${((leg.len || 0) / 1000).toFixed(1)} km${leg.f ? ' · not matched to track, shown as a straight line' : ''} · ${svcs.length} service${svcs.length === 1 ? '' : 's'} on this segment</p>` +
-    svcs.map(chip).join('') + '</div>').openOn(map);
 }
 
 function openStation(crs) {
-  const m = STNM[crs], st = STN[crs], p = POS[crs]; if (!m) return;
+  const st = STN[crs], p = POS[crs]; if (!st || !p) return;
   const svcs = [...(SERVED.get(crs) || [])].map(id => SVC[id]);
-  L.popup({maxWidth: 340, offset: [0, -4]}).setLatLng(m.getLatLng()).setContent(
+  const via = SERVICES.filter(s => !svcs.includes(s) && s.seqs.some(q => q.some(x => x.crs === crs && x.via)));
+  L.popup({maxWidth: 340, offset: [0, -4]}).setLatLng([p.lat, p.lon]).setContent(
     `<div class="popup"><h3>${esc(st.n)}</h3>` +
     `<p class="meta">CRS ${esc(crs)}${st.t.length ? ' · TIPLOC ' + esc(st.t.join(' / ')) : ''}${p.osm && p.osm !== st.n ? ' · OSM name: ' + esc(p.osm) : ''}</p>` +
-    `<p class="meta">Services calling here (${svcs.length})</p>${svcs.map(chip).join('')}</div>`).openOn(map);
+    `<p class="meta">Services calling here (${svcs.length})</p>${svcs.map(chip).join('')}` +
+    (via.length ? `<p class="meta">Passing without stopping (${via.length})</p>${via.map(chip).join('')}` : '') + '</div>').openOn(map);
 }
 
 /* ---------- legend, detail, filters ---------- */
@@ -2003,7 +2102,7 @@ function renderLegend() {
     SERVICES.filter(s => s.cat === cat).map(s =>
       `<div class="svc" data-id="${esc(s.id)}" tabindex="0" role="button" aria-label="Focus ${esc(s.name)}">` +
       `<input type="checkbox" checked data-toggle="${esc(s.id)}" aria-label="Show ${esc(s.name)}">` +
-      `<span class="sw ${s.style}" style="--c:${esc(s.color)}"></span>` +
+      `<span class="sw solid" style="--c:${esc(s.color)}"></span>` +
       `<span><span class="nm">${esc(s.name)}</span><span class="cd">${esc(s.codes)} · ${esc(s.grp)}</span></span></div>`).join('') +
     '</div>').join('');
 }
@@ -2016,16 +2115,15 @@ function legendState() {
   }
 }
 function setHidden(id, hide) {
-  const s = SVC[id]; if (!s || !s.layer) return;
-  if (hide) { hidden.add(id); map.removeLayer(s.layer); } else { hidden.delete(id); s.layer.addTo(map); }
+  if (!SVC[id]) return;
+  if (hide) hidden.add(id); else hidden.delete(id);
+  restyle();
 }
 function focusService(id) {
   focused = focused === id ? null : id;
   if (focused) {
     const s = SVC[focused];
     if (hidden.has(focused)) setHidden(focused, false);
-    for (const [ln] of s.lines || []) ln.bringToFront();
-    for (const m of Object.values(STNM)) m.bringToFront();
     if (s.bounds && s.bounds.isValid()) map.fitBounds(s.bounds, {paddingTopLeft: [36, 36], paddingBottomRight: [36, 36 + sheetPad()], maxZoom: 12});
   }
   restyle(); legendState(); renderDetail();
@@ -2037,7 +2135,7 @@ function renderDetail() {
   const stops = new Set(s.seqs.flat().filter(x => !x.via).map(x => x.crs));
   const lists = s.seqs.map((q, i) => (s.seqs.length > 1 ? `<h3>${i === 0 ? 'Main line' : 'Branch ' + i}</h3>` : '') +
     '<ol>' + q.map(x => `<li data-stn="${esc(x.crs)}" class="${x.via ? 'via' : ''}${POS[x.crs] ? '' : ' miss'}">${esc(STN[x.crs].n)}</li>`).join('') + '</ol>').join('');
-  d.innerHTML = `<h2><span class="sw ${s.style}" style="--c:${esc(s.color)}"></span>${esc(s.name)}</h2>` +
+  d.innerHTML = `<h2><span class="sw solid" style="--c:${esc(s.color)}"></span>${esc(s.name)}</h2>` +
     `<p class="meta">Service codes ${esc(s.codes)} · group ${esc(s.grp)} · ${stops.size} stops · about ${(s.km / 1000).toFixed(0)} km of route</p>` +
     lists + '<p class="hint">Grey: passed through, most trains don\'t stop. Red: no coordinates found in OSM. Click a station name to locate it on the map.</p>' +
     '<button type="button" data-unfocus>Clear focus and show all</button>';
@@ -2228,9 +2326,9 @@ function findStation(v) {
   return crs.find(c => c.toLowerCase() === t) || crs.find(c => STN[c].n.toLowerCase() === t) || crs.find(c => STN[c].n.toLowerCase().startsWith(t)) || crs.find(c => STN[c].n.toLowerCase().includes(t)) || null;
 }
 function goStation(crs) {
-  const m = STNM[crs]; if (!m) return;
+  const p = POS[crs]; if (!p) return;
   if (isPhone()) setPanel(false);
-  map.setView(m.getLatLng(), Math.max(map.getZoom(), 13));
+  map.setView([p.lat, p.lon], Math.max(map.getZoom(), 14));
   openStation(crs);
 }
 
@@ -2281,7 +2379,7 @@ function apply(data) {
   const built = buildLegs(POS);
   LEGS = built.legs; DATA = data; GEO = {};
   for (const [k, l] of Object.entries(data.legs)) { const g = l.n.map(i => [data.tn[2 * i], data.tn[2 * i + 1]]); GEO[k] = {n: l.n, f: l.f, g, len: lineLen(g)}; }
-  drawServices(); drawStations();
+  drawServices(); buildNet();
   const b = L.latLngBounds(Object.values(POS).map(p => [p.lat, p.lon]));
   if (b.isValid()) map.fitBounds(b, {padding: [20, 20]});
   restyle(); legendState();
@@ -2348,7 +2446,11 @@ async function load() {
   } finally { LOADING = false; }
 }
 
-window.__SWR__ = {route, buildGraph, buildLegs, legBox, SERVICES, STN, ALL_CRS, pdfInput: () => pdfInput()};
+window.__SWR__ = {route, buildGraph, buildLegs, legBox, SERVICES, STN, ALL_CRS, pdfInput: () => pdfInput(),
+  view: (lat, lon, z) => map.setView([lat, lon], z),
+  net: () => NETRES && {zoom: map.getZoom(), marks: NETRES.marks.length, labels: NETRES.labels.length, chains: NETRES.chains.length, kmax: KMAX,
+    line: +NETRES.sty.line.toFixed(3), spacing: +NETRES.sty.spacing.toFixed(3), casing: +(NETRES.sty.casing || 0).toFixed(3), dot: +NETRES.sty.mMajor.toFixed(3), majorOnly: NETRES.sty.majorOnly},
+  stationPoint: crs => { const mk = NETRES && NETRES.marks.find(m => m.crs === crs); return mk && {x: mk.x - NETRES.pad[0], y: NETRES.H - mk.y - NETRES.pad[1], r: mk.r}; }};
 main();
 }
 </script>
