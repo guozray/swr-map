@@ -8,7 +8,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="SWR Map">
 <script>/* home-screen icon + manifest, only when the page is served from a web link (they sit beside it) */
-if (location.protocol !== 'file:') document.write('<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png"><link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">');</script>
+if (location.protocol !== 'file:') document.write('<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png"><link rel="icon" type="image/svg+xml" href="icon.svg"><link rel="icon" type="image/png" sizes="32x32" href="icon-32.png">');</script>
 <title>SWR Service Network Map</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css'">
 <style>
@@ -21,9 +21,13 @@ if (location.protocol !== 'file:') document.write('<link rel="manifest" href="ma
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%;margin:0}
 body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",Roboto,Arial,sans-serif;color:var(--ink);background:var(--bg)}
-#app{display:grid;grid-template-columns:390px minmax(0,1fr);height:100vh}
-#panel{background:var(--panel);border-right:1px solid var(--line);overflow-y:auto}
-#map{height:100%;background:#e6ebf0}
+html,body{overflow:hidden}
+#app{position:fixed;inset:0;display:grid;grid-template-columns:390px minmax(0,1fr)}
+#panel{background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain}
+#map{height:100%;background:#e6ebf0;min-height:0}
+body:not(.panel-open) #app{grid-template-columns:minmax(0,1fr)}
+body:not(.panel-open) #panel{display:none}
+.sheet-bar{display:none}
 header{padding:18px 20px 12px;border-bottom:1px solid var(--line)}
 h1{font-size:21px;line-height:1.2;margin:0 0 4px}
 .sub{margin:0;color:var(--muted);font-size:12.5px}
@@ -86,11 +90,29 @@ footer a{color:inherit}
 .zl10 .lbl-major,.zl12 .lbl-minor{display:none}
 .leaflet-container{font:inherit}
 @media(max-width:760px){
-  #app{grid-template-columns:1fr;grid-template-rows:60vh auto;height:auto}
-  #map{order:1;height:60vh}
-  #panel{order:2;border-right:0;overflow:visible}
+  #app,body:not(.panel-open) #app{display:block}
+  #map{position:absolute;inset:0;height:auto}
+  #panel,body:not(.panel-open) #panel{display:block;position:fixed;left:0;right:0;bottom:0;z-index:1200;max-height:58%;border-right:0;
+    border-radius:16px 16px 0 0;box-shadow:0 -4px 24px rgba(14,29,47,.2);transform:translateY(105%);visibility:hidden;
+    transition:transform .25s ease,visibility 0s linear .25s}
+  body.panel-open #panel{transform:none;visibility:visible;transition:transform .25s ease,visibility 0s}
+  .sheet-bar{display:flex;position:sticky;top:0;z-index:2;background:var(--panel);justify-content:center;align-items:center;height:30px;touch-action:none;cursor:grab}
+  .sheet-bar i{width:40px;height:5px;border-radius:3px;background:#c9d2dc}
+  .sheet-bar button{position:absolute;right:8px;top:2px;min-height:0;width:44px;height:28px;padding:0;border:0;background:none;font-size:20px;line-height:1;color:var(--muted)}
+  header{padding-top:4px}
   #detail ol{columns:1}
 }
+@media(max-width:760px) and (prefers-reduced-motion:reduce){#panel{transition:none}}
+.leaflet-control-attribution{display:none}
+.credits{display:flex;align-items:flex-end;gap:4px;font-size:12px;line-height:1.35;color:#3d4b5a;pointer-events:none}
+.credits>*{pointer-events:auto}
+.credits .short{background:rgba(255,255,255,.78);padding:1px 6px;border-radius:4px;white-space:nowrap}
+.credits .short a,.credits .full a{color:inherit}
+.credits button{min-height:0;width:22px;height:22px;padding:0;border-radius:50%;border:1px solid #b9c4cf;background:rgba(255,255,255,.9);font:700 12px/1 Georgia,serif;color:#3d4b5a;flex:none}
+.credits .full{position:absolute;right:0;bottom:28px;width:min(300px,calc(100vw - 24px));background:#fff;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.25);padding:8px 10px;white-space:normal}
+.credits .full[hidden]{display:none}
+.panel-ctl a{display:flex;align-items:center;justify-content:center;color:#5b6b7d;cursor:pointer}
+.panel-ctl a.on{color:#fff;background:var(--accent)}
 .loc-ctl a{display:flex;align-items:center;justify-content:center;color:#5b6b7d;cursor:pointer}
 .loc-ctl a.on{color:#1a73e8}
 .loc-ctl a.follow{color:#fff;background:#1a73e8}
@@ -106,8 +128,10 @@ footer a{color:inherit}
 </style>
 </head>
 <body>
+<script>if (!matchMedia('(max-width: 760px)').matches) document.body.classList.add('panel-open');</script>
 <div id="app">
-  <aside id="panel">
+  <aside id="panel" aria-label="Services, search and tools">
+    <div class="sheet-bar" id="sheet-bar"><i aria-hidden="true"></i><button type="button" id="sheet-close" aria-label="Hide the panel">&times;</button></div>
     <header>
       <h1>SWR Service Network Map</h1>
       <p class="sub">Lines follow the real OpenStreetMap track; service groups, colours and line styles follow the SWR All Services map. Click a legend entry to focus a service; click a line or station for details.</p>
@@ -1709,6 +1733,7 @@ const hidden = new Set();
 
 function initMap() {
   map = L.map('map', {preferCanvas: true, minZoom: 6, maxZoom: 18, zoomSnap: 0.5});
+  map.attributionControl.setPrefix(false);
   canvas = L.canvas({padding: 0.4, tolerance: 6});
   // Base maps that need no API key and work when the page is opened as a local file (CARTO now needs a key; OSM tiles need a Referer).
   const ESRI = 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors, and the GIS user community';
@@ -1734,6 +1759,64 @@ function initMap() {
   map.on('zoomend', onZoom);
   onZoom();
   initLocate();
+  initPanelToggle();
+  initCredits();
+}
+
+/* ---------- panel: sidebar on computers, bottom sheet on phones ---------- */
+const isPhone = () => matchMedia('(max-width: 760px)').matches;
+let PANEL_BTN = null;
+function setPanel(open) {
+  document.body.classList.toggle('panel-open', !!open);
+  if (PANEL_BTN) { PANEL_BTN.classList.toggle('on', !!open); PANEL_BTN.title = open ? 'Hide the panel' : 'Show services, search and tools'; PANEL_BTN.setAttribute('aria-label', PANEL_BTN.title); PANEL_BTN.setAttribute('aria-expanded', String(!!open)); }
+  if (!isPhone() && map) setTimeout(() => map.invalidateSize(), 30);
+}
+const panelOpen = () => document.body.classList.contains('panel-open');
+const sheetPad = () => isPhone() && panelOpen() ? $('#panel').getBoundingClientRect().height : 0;
+function initPanelToggle() {
+  const Ctl = L.Control.extend({options: {position: 'topleft'}, onAdd() {
+    const box = L.DomUtil.create('div', 'leaflet-bar panel-ctl'), a = L.DomUtil.create('a', 'panel-btn', box);
+    a.href = '#'; a.setAttribute('role', 'button');
+    a.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+    L.DomEvent.on(a, 'click', e => { L.DomEvent.stop(e); setPanel(!panelOpen()); });
+    L.DomEvent.disableClickPropagation(box);
+    PANEL_BTN = a; return box;
+  }});
+  map.addControl(new Ctl());
+  setPanel(!isPhone());                                // computers start with the sidebar, phones with the full-screen map
+  $('#sheet-close').addEventListener('click', () => setPanel(false));
+  let y0 = null;                                       // drag the grab bar down to hide the sheet
+  const bar = $('#sheet-bar');
+  bar.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; y0 = e.clientY; try { bar.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ } });
+  bar.addEventListener('pointermove', e => { if (y0 != null && e.clientY - y0 > 0) $('#panel').style.transform = `translateY(${e.clientY - y0}px)`; });
+  const end = e => { if (y0 == null) return; const dy = e.clientY - y0; y0 = null; $('#panel').style.transform = ''; if (dy > 60) setPanel(false); };
+  bar.addEventListener('pointerup', end); bar.addEventListener('pointercancel', end);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && isPhone() && panelOpen()) setPanel(false); });
+}
+
+/* ---------- map credits: one short line, full list behind the (i) button ---------- */
+let CREDITS = null;
+function initCredits() {
+  const Ctl = L.Control.extend({options: {position: 'bottomright'}, onAdd() {
+    const box = L.DomUtil.create('div', 'credits');
+    box.innerHTML = '<div class="full" id="credits-full" hidden></div><span class="short"></span>' +
+      '<button type="button" aria-expanded="false" aria-controls="credits-full" aria-label="Map data credits">i</button>';
+    L.DomEvent.disableClickPropagation(box);
+    const btn = box.querySelector('button'), full = box.querySelector('.full');
+    L.DomEvent.on(btn, 'click', e => { L.DomEvent.stop(e); full.hidden = !full.hidden; btn.setAttribute('aria-expanded', String(!full.hidden)); if (!full.hidden) fillCredits(); });
+    CREDITS = box; return box;
+  }});
+  map.addControl(new Ctl());
+  map.on('baselayerchange overlayadd overlayremove', () => { if (CREDITS) setTimeout(fillCredits, 0); });
+  fillCredits();
+}
+function fillCredits() {
+  if (!CREDITS) return;
+  const ctl = map.attributionControl, html = ctl && ctl.getContainer() ? ctl.getContainer().innerHTML : '';
+  const esri = /Esri/.test(html);
+  CREDITS.querySelector('.short').innerHTML = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>' +
+    (esri ? ' &middot; Esri' : /OpenTopoMap/.test(html) ? ' &middot; OpenTopoMap' : '');
+  CREDITS.querySelector('.full').innerHTML = (esri ? 'Powered by <a href="https://www.esri.com" target="_blank" rel="noopener">Esri</a>. ' : '') + html;
 }
 
 /* ---------- my location (stays in the browser; nothing is sent anywhere) ---------- */
@@ -1831,11 +1914,20 @@ function styleOf(s, part, fb) {
   if (fb && part === 'inner') st.opacity = 0;
   return st;
 }
+function stnSize(major) {                         // station circles grow with the zoom, so zoomed-out lines are not buried under them
+  const z = map ? map.getZoom() : 8;
+  if (z < 8) return major ? {r: 2.4, w: 1} : {r: 1.3, w: 0.8};
+  if (z < 9.5) return major ? {r: 3, w: 1.1} : {r: 1.8, w: 0.9};
+  if (z < 11) return major ? {r: 3.8, w: 1.3} : {r: 2.6, w: 1.1};
+  if (z < 13) return major ? {r: 4.8, w: 1.5} : {r: 3.4, w: 1.4};
+  return major ? {r: 5.8, w: 1.7} : {r: 4.2, w: 1.6};
+}
 function restyle() {
   for (const s of SERVICES) for (const [ln, part] of s.lines || []) ln.setStyle(styleOf(s, part, ln.options.fb));
   for (const [crs, m] of Object.entries(STNM)) {
-    const on = !focused || (SERVED.get(crs) || new Set()).has(focused);
-    m.setStyle({opacity: on ? 1 : 0.25, fillOpacity: on ? 1 : 0.25});
+    const on = !focused || (SERVED.get(crs) || new Set()).has(focused), sz = stnSize(m.options.major);
+    m.setRadius(sz.r);
+    m.setStyle({opacity: on ? 1 : 0.25, fillOpacity: on ? 1 : 0.25, weight: sz.w});
     const el = m.getTooltip() && m.getTooltip().getElement();
     if (el) el.classList.toggle('dim', !on);
   }
@@ -1876,7 +1968,7 @@ function drawStations() {
   for (const [crs, set] of SERVED) {
     const p = POS[crs]; if (!p) continue;
     const major = MAJOR.includes(crs) || set.size >= 5;
-    const m = L.circleMarker([p.lat, p.lon], {renderer: canvas, radius: major ? 5.5 : 3.8, color: '#14202e', weight: 1.6, fillColor: '#fff', fillOpacity: 1});
+    const sz = stnSize(major), m = L.circleMarker([p.lat, p.lon], {renderer: canvas, radius: sz.r, color: '#14202e', weight: sz.w, fillColor: '#fff', fillOpacity: 1, major});
     m.bindTooltip(STN[crs].n, {permanent: true, direction: 'right', offset: [6, 0], className: 'stn-label ' + (major ? 'lbl-major' : 'lbl-minor')});
     m.on('click', () => openStation(crs));
     layer.addLayer(m); STNM[crs] = m;
@@ -1930,7 +2022,7 @@ function focusService(id) {
     if (hidden.has(focused)) setHidden(focused, false);
     for (const [ln] of s.lines || []) ln.bringToFront();
     for (const m of Object.values(STNM)) m.bringToFront();
-    if (s.bounds && s.bounds.isValid()) map.fitBounds(s.bounds, {padding: [36, 36], maxZoom: 12});
+    if (s.bounds && s.bounds.isValid()) map.fitBounds(s.bounds, {paddingTopLeft: [36, 36], paddingBottomRight: [36, 36 + sheetPad()], maxZoom: 12});
   }
   restyle(); legendState(); renderDetail();
 }
@@ -2133,6 +2225,7 @@ function findStation(v) {
 }
 function goStation(crs) {
   const m = STNM[crs]; if (!m) return;
+  if (isPhone()) setPanel(false);
   map.setView(m.getLatLng(), Math.max(map.getZoom(), 13));
   openStation(crs);
 }
@@ -2218,6 +2311,7 @@ async function fetchAll() {
 async function main() {
   renderLegend();
   if (typeof L === 'undefined') {
+    document.body.classList.add('panel-open');
     ui.error('The map library failed to load. Open this file directly in Chrome or Edge on a computer with internet access.');
     return;
   }
@@ -2238,6 +2332,7 @@ async function load() {
     if (data && data.snapshot) ui.log(`Using the network snapshot built into this page (OpenStreetMap track data from ${dateGB(data.ts)}); click “Re-fetch from OpenStreetMap” for the latest data.`);
     else if (data) ui.log('Using data cached on this device; click “Re-fetch from OpenStreetMap” for the latest data.');
   }
+  if (!data) setPanel(true);                           // progress and any errors are shown in the panel
   try {
     if (!data) data = await fetchAll();
     if (force) unforce();
@@ -2245,7 +2340,7 @@ async function load() {
   } catch (e) {
     const s = force && snapshotData();
     if (s) { unforce(); ui.log(`Re-fetch failed (${e.message}); showing the built-in snapshot from ${dateGB(s.ts)} instead.`, 'warn'); apply(s); }
-    else ui.error(`Couldn\'t fetch the OpenStreetMap data: ${e.message}. OpenStreetMap\'s free data servers are often busy. Wait a minute and press Try again; parts already downloaded are kept.`, load);
+    else { setPanel(true); ui.error(`Couldn\'t fetch the OpenStreetMap data: ${e.message}. OpenStreetMap\'s free data servers are often busy. Wait a minute and press Try again; parts already downloaded are kept.`, load); }
   } finally { LOADING = false; }
 }
 
