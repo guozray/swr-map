@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0e1d2f">
+<meta name="theme-color" content="#005d95">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="SWR Map">
@@ -911,6 +911,15 @@ function renderFrame(ops, fr, ctx) {
   for (const g of geo.values()) { if (g.c.fb) { fbLines.push(g.xy); continue; } for (const [si, xy] of g.lines) bySvc[si].push(xy); }
   const RV = [R6[0] - 40, R6[1] - 40, R6[2] + 40, R6[3] + 40], vis = isView ? (p => clipLine(p, RV)) : (p => [p]);
   layer(ops, 'SWR services', () => {
+    if (isView && sty.overview) {                    // on screen, zoomed out: one line per stretch of track, like a network map, so nothing piles up
+      const shown = g => !g.c.fb && g.c.order.some(si => !(ctx.hidden && ctx.hidden.has(si)));
+      const foc = ctx.focus, run = (pick) => { for (const g of geo.values()) if (shown(g) && pick(g)) for (const p of vis(g.xy)) pathXY(ops, p); };
+      if (foc != null) ops.add('%op 0.22\n');
+      ops.add(`q ${hex3(sty.overview)} RG ${n2(sty.line)} w 1 J 1 j\n`); run(() => true); ops.add('S Q\n');
+      if (foc != null) { ops.add('%op 1\n'); ops.add(`q ${hex3(S[foc].color)} RG ${n2(sty.line + 0.6)} w 1 J 1 j\n`); run(g => g.c.order.includes(foc)); ops.add('S Q\n'); }
+      stroke(fbLines.flatMap(vis), COL.fb, sty.line, [sty.line * 2.5, sty.line * 2]);
+      return;
+    }
     const order = S.map((s, i) => i).sort((a, b) => ({outer: 0, iow: 1, sub: 2}[S[a].cat] - {outer: 0, iow: 1, sub: 2}[S[b].cat]));
     if (isView && sty.casing > 0) for (const si of order) {   // on screen, zoomed in: a white casing under every line, so lines side by side read as separate thin strokes
       const parts = bySvc[si]; if (!parts.length && !curves[si].length) continue;
@@ -1938,9 +1947,9 @@ function nearestInfo(ll, acc) {
 }
 
 /* ---------- the network, drawn like ink on the map ----------
-   Every service is a thin solid line; services sharing track run side by side; stations are small white dots
-   (pills across a bundle). Line width and dot size are fixed on screen at every zoom. Zoomed out, lines sharing
-   track close up into one; zoomed in they separate. Drawn with the same renderer as the PDF, onto a canvas pinned
+   Every service is a thin solid line; services sharing track run side by side with a fixed gap; stations are small
+   white dots (pills across a bundle). Line width, gap and dot size are fixed on screen at every zoom. Zoomed out
+   (below DETAIL_Z) the network is drawn once per stretch of track in SWR blue, as a network map would. Drawn with the same renderer as the PDF, onto a canvas pinned
    to the map: it follows pinch-zoom and Leaflet's zoom animation frame by frame, redrawn live when that's quick. */
 /* ---------- pay as you go areas (Oyster / contactless) ----------
    SWR network map, December 2025, and southwesternrailway.com: Oyster and contactless across the London area,
@@ -1986,15 +1995,15 @@ function drawPayg(g, layer, fr, H, dpr) {
 }
 const R_EARTH = 6378137, MERC_W = 2 * Math.PI * R_EARTH;
 const merc = (lat, lon) => { const f = Math.max(-85, Math.min(85, lat)) * RAD; return [R_EARTH * lon * RAD, R_EARTH * Math.log(Math.tan(Math.PI / 4 + f / 2))]; };
-const LINE_PX = 2.2, GAP_PX = 0.8, DOT_PX = 2.5;      // screen pixels, the same at every zoom
-const BUNDLE_M = 160;                                 // zoomed out, a bundle is never wider than ~160 m on the ground, so lines close up into one (fully apart from about z15)
+const LINE_PX = 2, GAP_PX = 1, DOT_PX = 2.5;          // screen pixels, the same at every zoom
+const DETAIL_Z = 13;                                  // from this zoom in, every service has its own line, side by side; further out, one SWR-blue line per stretch of track
+const SWR_BLUE = '#0099D5';
 let LIVE_MS = 14;                                     // redraw on every frame of a pinch or zoom animation when a full draw takes at most this long
 const EMPTY_BASE = {coast: [], parks: [], rivers: [], motorway: [], trunk: [], rail: [], places: []};
 let NET = null, NETIN = null, NETRES = null, NETLAYER = null, KMAX = 1;
 function netStyle(z) {
-  const gpp = MERC_W / (256 * Math.pow(2, z)) * Math.cos(map.getCenter().lat * RAD);   // ground metres per pixel
-  const sp = Math.min(LINE_PX + GAP_PX, BUNDLE_M / KMAX / gpp);
-  return {line: LINE_PX, spacing: sp, casing: sp > LINE_PX + 0.1 ? sp : 0, inner: 0, centre: 0, solid: true, pill: true, majorOnly: z < 11,
+  const detail = z >= DETAIL_Z, sp = detail ? LINE_PX + GAP_PX : 0;
+  return {line: LINE_PX, spacing: sp, casing: sp, overview: detail ? null : SWR_BLUE, inner: 0, centre: 0, solid: true, pill: true, majorOnly: z < 11,
     mMin: DOT_PX, mMajor: DOT_PX, mPad: 0, mStroke: 1, mStrokeMajor: 1.3,
     name: 12, nameMajor: 12.5, code: 0, halo: 3, ring: 5, labels: z < 10 ? 'major' : 'all',
     place: {city: 0, town: 0, suburb: 0, village: 0}, park: 0, river: 0, motorway: 0, trunk: 0, rail: 0, coast: 0, grat: 1, gratLabel: 0, simplify: 0.3};
@@ -2219,7 +2228,8 @@ function openStation(crs) {
 
 /* ---------- legend, detail, filters ---------- */
 function renderLegend() {
-  $('#legend').innerHTML = ['sub', 'outer', 'iow'].map(cat => `<div class="grp"><h2>${CAT[cat]}</h2>` +
+  $('#legend').innerHTML = '<p class="hint">Zoomed out, the network is one SWR-blue line; zoom in to neighbourhood level to see each service side by side in its own colour.</p>' +
+    ['sub', 'outer', 'iow'].map(cat => `<div class="grp"><h2>${CAT[cat]}</h2>` +
     SERVICES.filter(s => s.cat === cat).map(s =>
       `<div class="svc" data-id="${esc(s.id)}" tabindex="0" role="button" aria-label="Focus ${esc(s.name)}">` +
       `<input type="checkbox" checked data-toggle="${esc(s.id)}" aria-label="Show ${esc(s.name)}">` +
