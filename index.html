@@ -464,6 +464,44 @@ function chainBias(net, N = Infinity, hid = NOHID) {
   const res = C.map(c => { const lim = c.order.length / 2 + 4, cl = v => Math.max(-lim, Math.min(lim, v)); return [cl(x[2 * c.id]), cl(x[2 * c.id + 1])]; });
   cache.set(ck, res); return res;
 }
+/* Where a branch leaves a bigger bundle, its lanes are set to line up exactly with that bundle's at the junction, so a branch
+   line hidden on the bigger bundle (zoomed out) can lie right under a line of it and come out from under it where the
+   bundles part. The branch is set so that, of its lines that sit together on the bigger bundle, the one nearest the middle of
+   it carries straight on; the others make room for the hidden ones by moving outwards, away from the middle, before the
+   junction. Only where the branch is long enough to ease back to its own lanes along its length without a visible slant. */
+function forkBias(net, N, hid, mpl) {
+  const base = chainBias(net, N, hid), ck = N + '|' + hid.key + '|' + Math.round(Math.log2(Math.max(mpl, 1e-3)) * 4);
+  const cache = net.forkCache || (net.forkCache = new Map()); if (cache.has(ck)) return cache.get(ck);
+  const res = base.map(b => b.slice()), L = c => lanes(net, c, N, hid), ends = new Map();
+  for (const c of net.chains) {
+    if (c.fb) continue; const n0 = c.nodes[0], n1 = c.nodes[c.nodes.length - 1]; if (n0 === n1) continue;
+    for (const [u, e] of [[n0, 0], [n1, 1]]) { let l = ends.get(u); if (!l) ends.set(u, l = []); l.push({c, e}); }
+  }
+  const lenOf = c => { let a = 0; for (let i = 1; i < c.nodes.length; i++) a += Math.hypot(net.X[c.nodes[i]] - net.X[c.nodes[i - 1]], net.Y[c.nodes[i]] - net.Y[c.nodes[i - 1]]); return a; };
+  for (const l of ends.values()) {
+    if (l.length < 3) continue;
+    l.sort((p, q) => q.c.order.length - p.c.order.length || p.c.id - q.c.id);
+    const S = l[0], lS = L(S.c), sS = S.e === 1 ? 1 : -1, xS = base[S.c.id][S.e], vS = m => sS * (lS.pos.get(m) + xS), mid = sS * xS;
+    const sv = lS.vis.slice().sort((a, b) => vS(a) - vS(b)), onS = new Set(S.c.order);
+    for (const F of l.slice(1)) {
+      if (F.c === S.c) continue;
+      const lF = L(F.c), sF = F.e === 0 ? 1 : -1, xF = base[F.c.id][F.e], vF = m => sF * (lF.pos.get(m) + xF);
+      const isG = new Set(lF.vis.filter(m => onS.has(m) && lS.top.has(m))); if (!isG.size) continue;
+      let core = [], cur = [];
+      const close = () => { if (cur.length > core.length || (cur.length && cur.length === core.length && Math.min(...cur) < Math.min(...core))) core = cur; cur = []; };
+      for (const x of sv) { if (isG.has(x)) cur.push(x); else close(); }
+      close();
+      const cs = core.slice().sort((a, b) => vF(a) - vF(b)); let ok = true;
+      for (let i = 1; i < cs.length; i++) if (vS(cs[i]) < vS(cs[i - 1])) ok = false;
+      if (!ok) continue;
+      let an = core[0]; for (const g of core) { const d = Math.abs(vS(g) - mid) - Math.abs(vS(an) - mid); if (d < -1e-9 || (d <= 1e-9 && g < an)) an = g; }
+      const x = sF * vS(an) - lF.pos.get(an);
+      if (Math.abs(x - xF) * mpl / Math.max(lenOf(F.c), 1) > 0.08) continue;
+      res[F.c.id][F.e] = x;
+    }
+  }
+  cache.set(ck, res); return res;
+}
 function roundCorners(xy, r) {                       // soften corners sharper than ~20 degrees; same number of points
   const n = xy.length / 2; if (n < 3) return xy;
   const o = xy.slice();
@@ -1075,7 +1113,7 @@ function renderFrame(ops, fr, ctx) {
   const geo = new Map(), half = new Map();
   const fancy = isView && !sty.overview && sty.spacing > 0;   // on screen, every service in its own colour
   const visN = isView && sty.visN ? sty.visN : Infinity, hidS = ctx.hidden && ctx.hidden.size ? {has: s => ctx.hidden.has(s), key: [...ctx.hidden].sort((a, b) => a - b).join(',')} : NOHID;
-  const bias = fancy ? chainBias(net, visN, hidS) : null, lane = c => lanes(net, c, visN, hidS);
+  const bias = fancy ? forkBias(net, visN, hidS, sty.spacing * fr.mpp) : null, lane = c => lanes(net, c, visN, hidS);
   const cullM = [fr.ext[0] - 26 * fr.mpp, fr.ext[1] - 26 * fr.mpp, fr.ext[2] + 26 * fr.mpp, fr.ext[3] + 26 * fr.mpp];
   for (const c of net.chains) {
     if (!c.bb) { const ns = c.nodes, q = new Array(ns.length * 2); for (let i = 0; i < ns.length; i++) { q[2 * i] = net.X[ns[i]]; q[2 * i + 1] = net.Y[ns[i]]; } c.bb = bbox(q); }
@@ -1152,9 +1190,49 @@ function renderFrame(ops, fr, ctx) {
     for (const p of out) p.bb = bbox(p.xy);
     return out;
   }
+  /* Where a branch leaves a bigger bundle (lanes lined up there, see forkBias), its lines go round the curve in their own
+     places on the branch, so the whole branch leaves together and every line of it shows from the junction on. They get
+     there on the bigger bundle, before the curve. A line hidden on the bigger bundle (zoomed out) lies under the line already
+     in its place there and comes out from under it where the bundles part; where its place is off the edge of the bundle, it
+     lies under the branch's nearest line and comes out as that line moves outwards to make room - all with the same ease, so
+     they spread without crossing. A branch line that sits elsewhere in the bigger bundle crosses to its place early, under the
+     others. In this line's walk frame (left of travel +) */
+  function zipCfg(cS, onS, cF, onF) {
+    const lS = lane(cS), lF = lane(cF), spx = sty.spacing;
+    const oS = m => (lS.pos.get(m) + onS.bb) * spx * onS.sg, oF = m => (lF.pos.get(m) + onF.bb) * spx * onF.sg;
+    const onSo = new Set(cS.order), mem = lF.vis.filter(m => onSo.has(m)), isG = new Set(mem.filter(m => lS.top.has(m)));
+    if (!isG.size) return null;
+    const sv = lS.vis.slice().sort((a, b) => oS(a) - oS(b));
+    let core = [], cur = [];
+    const close = () => { if (cur.length > core.length || (cur.length && cur.length === core.length && Math.min(...cur) < Math.min(...core))) core = cur; cur = []; };
+    for (const x of sv) { if (isG.has(x)) cur.push(x); else close(); }
+    close();
+    const cs = core.slice().sort((a, b) => oF(a) - oF(b)), inCore = new Set(core);
+    for (let i = 1; i < cs.length; i++) if (oS(cs[i]) < oS(cs[i - 1])) return null;   // the branch's own lines swap places: as before
+    const res = new Map(); let maxMove = 0, any = false;
+    for (const m of mem) {
+      const t = oF(m); let c, kind, cover = null, top = false;
+      if (inCore.has(m)) { c = oS(m); kind = 'core'; }
+      else if (lS.top.has(m)) { c = oS(m); kind = 'cross'; }
+      else {
+        for (const x of sv) if (Math.abs(oS(x) - t) < 0.25 * spx) { cover = x; break; }
+        if (cover != null) kind = 'cov';
+        else { let bd = Infinity; for (const x of cs) { const d = Math.abs(oF(x) - t); if (d < bd - 1e-6 || (d <= bd + 1e-6 && x < cover)) { bd = d; cover = x; } } kind = 'fan'; }
+        c = oS(cover);
+      }
+      if (kind === 'core' && Math.abs(t - c) > 0.01) {   // moving over on the bigger bundle: on top, unless it passes other lines there
+        const lo = Math.min(c, t) + 0.3 * spx, hi = Math.max(c, t) - 0.3 * spx;
+        top = !sv.some(x => !inCore.has(x) && oS(x) > lo && oS(x) < hi);
+      }
+      if (kind === 'core' || kind === 'fan' || kind === 'cov') maxMove = Math.max(maxMove, Math.abs(t - c));
+      if (kind !== 'core' || Math.abs(t - c) > 0.01) any = true;
+      res.set(m, {c, t, kind, cover, top});
+    }
+    return any ? {res, maxMove} : null;
+  }
   function emitRun(s, run, out, lead, tail) {
     const spx = sty.spacing, V = [], SG = [];         // points of the track through the run (offset in/out, half-width of the bundle there) and the stretches between
-    const LM = 1.5 * 200 / fr.mpp, seq = [...(lead ? [lead] : []), ...run, ...(tail ? [tail] : [])];   // lead/tail: only the ~300 m next to the run, never drawn
+    const LM = 750 / fr.mpp + 200, seq = [...(lead ? [lead] : []), ...run, ...(tail ? [tail] : [])];   // lead/tail: only the stretch next to the run (trimmed further below)
     for (const t of seq) {
       const g = geo.get(t.c), c = g.c, xy = g.xy, u = g.u, n = xy.length / 2, b = bias[c.id], ln = lane(c);
       const k = s === ctx.focus ? 1e6 : c.order.length, ps = ln.pos.get(s), sg = t.fwd ? 1 : -1;   // layers: smaller bundles under bigger, the picked service on top
@@ -1170,15 +1248,27 @@ function renderFrame(ops, fr, ctx) {
         if (q === q0 && t === run[0] && V.length) V[V.length - 1].runS = true;   // where the visible line will start
         if (q === q0 && t === tail && V.length) V[V.length - 1].runE = true;     // and end
         const i = t.fwd ? q : n - 1 - q, x = xy[2 * i], y = xy[2 * i + 1], bb = b[0] + (b[1] - b[0]) * u[i];
-        const d = (ps + bb) * spx * sg, hw = (ln.k / 2 + Math.abs(bb) + 0.5) * spx, last = V[V.length - 1];
+        const d = (ps + bb) * spx * sg, hw = (ln.k / 2 + Math.abs(bb) + 0.5) * spx, last = V[V.length - 1], on = {c, bb, sg};
         if (q === q0 && last) {
-          if (Math.hypot(last.x - x, last.y - y) < 0.75) { last.dOut = d; last.hw = Math.max(last.hw, hw); last.jn = true; continue; }   // a junction
+          if (Math.hypot(last.x - x, last.y - y) < 0.75) { last.dOut = d; last.hw = Math.max(last.hw, hw); last.jn = true; last.onOut = on; continue; }   // a junction
           SG.push({k: Math.min(SG[SG.length - 1].k, k) - 0.5, link: true});                                               // a short link across a station
         } else if (q > q0) SG.push({k, link: false});
-        V.push({x, y, dIn: d, dOut: d, hw});
+        V.push({x, y, dIn: d, dOut: d, hw, onIn: on});
       }
     }
     if (V.length < 2) return;
+    for (let vi = 0; vi < V.length; vi++) {
+      const v = V[vi]; if (!v.jn || !v.onOut || s === ctx.focus) continue;
+      const A = v.onIn.c, B = v.onOut.c; if (A === B) continue;
+      const sA = A.order.length > B.order.length || (A.order.length === B.order.length && A.id < B.id);   // the bigger bundle before the junction
+      const onS = sA ? v.onIn : v.onOut, onF = sA ? v.onOut : v.onIn, cfg = zipCfg(onS.c, onS, onF.c, onF), me = cfg && cfg.res.get(s);
+      if (!me) continue;
+      v.zip = {cfg, me, sA};
+      if (me.kind !== 'cov' && me.kind !== 'fan') continue;
+      const pg = lane(onS.c).pos.get(me.cover);       // hidden on the bigger bundle: there it lies under its cover
+      if (sA) { for (let q = 0; q < vi; q++) { const o = V[q].onIn; V[q].dIn = V[q].dOut = (pg + o.bb) * spx * o.sg; } v.dIn = (pg + v.onIn.bb) * spx * v.onIn.sg; }
+      else { v.dOut = (pg + v.onOut.bb) * spx * v.onOut.sg; for (let q = vi + 1; q < V.length; q++) { const o = V[q].onIn; V[q].dIn = V[q].dOut = (pg + o.bb) * spx * o.sg; } }
+    }
     // round sharp corners - mostly where a branch leaves a junction at an angle - with a radius that clears the widest bundle
     // there, the same for every line taking that corner, so the lines stay parallel round it instead of folding over
     const W = [V[0]], S2 = [];
@@ -1193,7 +1283,8 @@ function renderFrame(ops, fr, ctx) {
           for (let q = 0; q <= NF; q++) {
             const t = q / NF, w = 1 - t, after = q > NF / 2;
             W.push({x: w * w * x0 + 2 * w * t * v.x + t * t * x2, y: w * w * y0 + 2 * w * t * v.y + t * t * y2,
-              dIn: after ? v.dOut : v.dIn, dOut: q >= NF / 2 ? v.dOut : v.dIn, hw: v.hw, jn: v.jn && q === NF / 2, runS: v.runS && q === NF / 2, runE: v.runE && q === NF / 2});
+              dIn: after ? v.dOut : v.dIn, dOut: q >= NF / 2 ? v.dOut : v.dIn, hw: v.hw, jn: v.jn && q === NF / 2, runS: v.runS && q === NF / 2, runE: v.runE && q === NF / 2,
+              onIn: v.onIn, onOut: q === NF / 2 ? v.onOut : null, zip: q === NF / 2 ? v.zip : null});
             S2.push({k: q <= NF / 2 ? SG[i - 1].k : SG[i].k, link: false});
           }
           continue;
@@ -1201,8 +1292,8 @@ function renderFrame(ops, fr, ctx) {
       }
       W.push(v); S2.push(SG[i - 1]);
     }
-    const P = [], dIn = [], dOut = [], segK = S2.map(g => g.k), links = [], jv = []; let wS = 0, wE = -1;
-    for (const v of W) { if (v.jn) jv.push(P.length / 2); if (v.runS) wS = P.length / 2; if (v.runE) wE = P.length / 2; P.push(v.x, v.y); dIn.push(v.dIn); dOut.push(v.dOut); }
+    const P = [], dIn = [], dOut = [], segK = S2.map(g => g.k), links = [], jv = [], onA = [], onB = [], ZP = []; let wS = 0, wE = -1;
+    for (const v of W) { if (v.jn) jv.push(P.length / 2); if (v.runS) wS = P.length / 2; if (v.runE) wE = P.length / 2; P.push(v.x, v.y); dIn.push(v.dIn); dOut.push(v.dOut); onA.push(v.onIn); onB.push(v.onOut || v.onIn); ZP.push(v.zip || null); }
     S2.forEach((g, j) => { if (g.link) links.push(j); });
     const m = P.length / 2; if (m < 2) return;
     const T = new Float64Array(m); for (let i = 1; i < m; i++) T[i] = T[i - 1] + Math.hypot(P[2 * i] - P[2 * i - 2], P[2 * i + 1] - P[2 * i - 1]);
@@ -1213,16 +1304,72 @@ function renderFrame(ops, fr, ctx) {
     {
       const pAt = t => { let a = 0, b = m - 1; while (b - a > 1) { const h = (a + b) >> 1; if (T[h] <= t) a = h; else b = h; } const f = T[b] > T[a] ? (t - T[a]) / (T[b] - T[a]) : 0; return [P[2 * a] + (P[2 * b] - P[2 * a]) * f, P[2 * a + 1] + (P[2 * b + 1] - P[2 * a + 1]) * f]; };
       const dir = (a, b) => { const p = pAt(a), q = pAt(b); return Math.atan2(q[1] - p[1], q[0] - p[0]); };   // the track's turn, not a change of place
+      const evs = [0, T[m - 1]]; for (const i of jv) evs.push(T[i]); for (const li of links) evs.push(T[li], T[li + 1]);
       for (const i of jv) {
-        const t0 = T[i], a = Math.min(TA / fr.mpp, t0 - 2), b = Math.min(TB / fr.mpp, T[m - 1] - t0 - 2);
+        const t0 = T[i]; let a = Math.min(TA / fr.mpp, t0 - 2), b = Math.min(TB / fr.mpp, T[m - 1] - t0 - 2);
         if (a < 4 || b < 4) continue;                // too small to see, or the line starts or ends right there
         let th = Math.abs(dir(t0 + b / 6, t0 + b) - dir(t0 - a, t0 - a / 6)); if (th > Math.PI) th = 2 * Math.PI - th;
-        if (th >= 0.4 && th <= 1.9) jt.push({t0, a, b});   // not hardly a turn, nor doubling back
+        if (!((th >= 0.4 || ZP[i]) && th <= 1.9)) continue;   // not hardly a turn (unless lines move over there), nor doubling back
+        // the curve has to start before the two ways meet and end after it, or it bends back on itself: where a branch
+        // really parts from the line some way before the junction point, start (or end) the curve further out - where it
+        // matters, that is: where lines move over in it by much for its size (zoomed out)
+        let lo = 0, hi = T[m - 1]; for (const e of evs) { if (e < t0 - 0.5 && e > lo) lo = e; if (e > t0 + 0.5 && e < hi) hi = e; }
+        const aMax = Math.min(3 * TA / fr.mpp, t0 - lo - 4, t0 - 2), bMax = Math.min(3 * TB / fr.mpp, hi - t0 - 4, T[m - 1] - t0 - 2);
+        for (let it = 0; it < 5; it++) {
+          const A = pAt(t0 - a), B = pAt(t0 + b), fa = dir(Math.max(0, t0 - 1.5 * a), t0 - a), fb = dir(t0 + b, Math.min(T[m - 1], t0 + 1.5 * b));   // the ways in and out, beyond the curve
+          const ux = Math.cos(fa), uy = Math.sin(fa), vx = Math.cos(fb), vy = Math.sin(fb), Dx = B[0] - A[0], Dy = B[1] - A[1], D = Math.hypot(Dx, Dy);
+          const det = ux * vy - uy * vx; if (Math.abs(det) < 0.15 || !ZP[i] || D > 6 * ZP[i].cfg.maxMove) break;
+          const sa = (Dx * vy - Dy * vx) / det, sb = (ux * Dy - uy * Dx) / det;   // A + sa*u = B - sb*v: where the two ways meet
+          let grew = false;
+          if (sa < 0.3 * D && a < aMax - 0.5) { a = Math.min(aMax, a * 1.4); grew = true; }
+          if (sb < 0.3 * D && b < bMax - 0.5) { b = Math.min(bMax, b * 1.4); grew = true; }
+          if (!grew) break;
+        }
+        jt.push({t0, a, b});
       }
     }
-    const jumps = [];
+    const jumps = [], spans = [], DZ = 6, zA = [], zB = [];
+    const ev = [...(lead ? [] : [{t: 0}]), ...(tail ? [] : [{t: T[m - 1]}])]; for (const i of jv) ev.push({t: T[i], i}); for (const li of links) ev.push({t: T[li]}, {t: T[li + 1]});
+    const room = (i, dir, a, b) => {                  // room for the lines to move over: to the next junction (its curve) or the end
+      let r = null; for (const e of ev) if (dir > 0 ? e.t > T[i] + 0.5 && (!r || e.t < r.t) : e.t < T[i] - 0.5 && (!r || e.t > r.t)) r = e;
+      if (!r) r = {t: dir > 0 ? T[m - 1] : 0};        // a hidden stretch drawn only in part: as long as need be
+      const jr = r.i != null ? jt.find(x => Math.abs(x.t0 - r.t) < 1) : null, other = jr ? (dir > 0 ? jr.a : jr.b) : 0;
+      const len = (dir > 0 ? r.t - T[i] - b : T[i] - a - r.t) - other - 3 * DZ;
+      return r.i != null && ZP[r.i] ? len / 2 : len;
+    };
     for (let i = 1; i < m - 1; i++) {
-      const dl = dOut[i] - dIn[i]; if (Math.abs(dl) < 0.01) continue;
+      const dl = dOut[i] - dIn[i], z = ZP[i];
+      if (z) {
+        const jj = jt.find(x => Math.abs(x.t0 - T[i]) < 1), a = jj ? jj.a : 0, b = jj ? jj.b : 0, me = z.me;
+        const under = Math.min(segK[i - 1], segK[i]) - 0.5, hold = me.kind === 'core' ? null : under;
+        // the lines of the branch move over together, done by the end of the curve: what of it falls inside the curve is
+        // rounded into it - the way the branch turns, so the curve just begins a little earlier - and the rest comes before it,
+        // on the bigger bundle. A line crossing from elsewhere in the bundle does it before the curve, under the others
+        const LF = Math.max(8, Math.min(room(i, z.sA ? -1 : 1, a, b) + a + b, Math.max(150 / fr.mpp, 6 * z.cfg.maxMove + 20)));
+        const L1 = Math.min(56, Math.max(10, 2.6 * Math.abs(dl) + 8)), cross = me.kind === 'cross';
+        // under its cover only until out from under it: a line that comes out as the branch's lines spread is free once they
+        // have (and then counts as shown there, for a station marker, say); one under a line of the other branch, until
+        // the bundles part
+        const cv = me.cover != null ? z.cfg.res.get(me.cover) : null, spread = me.kind === 'fan' || (me.kind === 'cov' && cv && Math.abs(cv.t - cv.c) > 0.01);
+        const k = me.kind === 'core' && me.top ? null : spread ? null : under;
+        // a line that moves over before the curve gets one curve for both, from where it starts to move: no wiggle between
+        const sp = spread ? {rel: -0.25} : {k: hold};
+        if (z.sA) {                                   // bigger bundle (where the lines get to their places), curve, branch
+          const c0 = T[i] - a, j0 = cross ? c0 - DZ - L1 : T[i] + b - 2 - LF, j1 = cross ? c0 - DZ : T[i] + b - 2;
+          if (Math.abs(dl) > 0.01) jumps.push({i, dl, a: Math.max(0.5, j0), b: Math.max(1, j1), k, z: true});
+          if (hold != null) spans.push({a: cross ? Math.max(0.5, j0) : -1, b: spread ? j0 + 0.85 * LF : T[i] + b + LF, ...sp});
+          if (jj && !cross && Math.abs(dl) > 0.01 && j0 < c0 - 1) jj.a = T[i] - Math.max(0.5, j0);
+          zA[i] = j0;
+        } else {                                      // branch, curve, bigger bundle
+          const c1 = T[i] + b, j0 = cross ? c1 + DZ : T[i] - a + 2, j1 = cross ? c1 + DZ + L1 : T[i] - a + 2 + LF;
+          if (Math.abs(dl) > 0.01) jumps.push({i, dl, a: j0, b: j1, k, z: true});
+          if (hold != null) spans.push({a: spread ? j0 + 0.15 * LF : T[i] - a - LF, b: cross ? j1 : Infinity, ...sp});
+          if (jj && !cross && Math.abs(dl) > 0.01 && j1 > c1 + 1) jj.b = Math.min(T[m - 1] - 0.5, j1) - T[i];
+          zB[i] = j1;
+        }
+        continue;
+      }
+      if (Math.abs(dl) < 0.01) continue;
       const L = Math.min(56, Math.max(10, 2.6 * Math.abs(dl) + 8));
       jumps.push({i, dl, a: T[i] - L / 2, b: T[i] + L / 2, k: Math.abs(dl) >= 0.45 * spx ? Math.min(segK[i - 1], segK[i]) - 0.5 : null});
     }
@@ -1230,18 +1377,18 @@ function renderFrame(ops, fr, ctx) {
     // across on the shared stretch, clear of the turn and under the others, then runs hidden under the line next to its new
     // place until the two branches part - so it leaves the fork already tucked in beside the other lines of its branch. The
     // shared stretch is the bigger bundle: before the junction or after it, depending on which way this train runs
+    const passes = (i, before) => {                   // does moving across at junction i take this line past other lines on the shared stretch?
+      const on = before ? onA[i] : onB[i]; if (!on) return true;
+      const from = before ? dIn[i] : dOut[i], to = before ? dOut[i] : dIn[i], lo = Math.min(from, to) + 0.3 * spx, hi = Math.max(from, to) - 0.3 * spx, ln = lane(on.c);
+      for (const s2 of ln.top) { if (s2 === s) continue; const d2 = (ln.pos.get(s2) + on.bb) * spx * on.sg; if (d2 > lo && d2 < hi) return true; }
+      return false;
+    };
     for (const jj of jt) {
-      const jm = jumps.find(x => Math.abs(T[x.i] - jj.t0) < 1 && x.k != null); if (!jm) continue;
-      const L = jm.b - jm.a, i = jm.i;
-      if (segK[i - 1] >= segK[i]) { const e = jj.t0 - jj.a; jm.a = Math.max(0.5, e - L); jm.b = Math.max(jm.a + 1, e); }
+      const jm = jumps.find(x => Math.abs(T[x.i] - jj.t0) < 1 && x.k != null && !x.z); if (!jm) continue;
+      const L = jm.b - jm.a, i = jm.i, before = segK[i - 1] >= segK[i];
+      if (!passes(i, before)) { jm.k = null; continue; }   // only fanning out beside its neighbours: along the curve, in sight
+      if (before) { const e = jj.t0 - jj.a; jm.a = Math.max(0.5, e - L); jm.b = Math.max(jm.a + 1, e); }
       else { const e = jj.t0 + jj.b; jm.b = Math.min(T[m - 1] - 0.5, e + L); jm.a = Math.min(jm.b - 1, e); }
-      jm.moved = true;
-    }
-    for (const jm of jumps) {                         // where a hidden line surfaces (or goes under), it changes place out of sight
-      if (jm.moved) continue;
-      const L = jm.b - jm.a;
-      if (lead && Math.abs(T[jm.i] - T[wS]) < 1) { jm.b = T[jm.i]; jm.a = Math.max(0.5, jm.b - L); }
-      else if (tail && wE >= 0 && Math.abs(T[jm.i] - T[wE]) < 1) { jm.a = T[jm.i]; jm.b = Math.min(T[m - 1] - 0.5, jm.a + L); }
     }
     const tq = Array.from(T);                         // the points of the track, plus one every ~2.5 px inside each ease
     for (const j of jumps) { const a = Math.max(0, j.a), b = Math.min(T[m - 1], j.b), n = Math.max(2, Math.ceil((b - a) / 2.5)); for (let q = 0; q <= n; q++) tq.push(a + (b - a) * q / n); }
@@ -1304,11 +1451,17 @@ function renderFrame(ops, fr, ctx) {
       const tm = (ts[q - 1] + ts[q]) / 2; g = segAt(tm, g);
       let k = segK[g]; for (const j of jumps) if (j.k != null && tm > j.a && tm < j.b) k = Math.min(k, j.k);
       for (const j of jt) if (j.k != null && tm > j.lo && tm < j.hi) k = Math.min(k, j.k);
+      for (const sp of spans) if (tm > sp.a && tm < sp.b) k = Math.min(k, sp.rel != null ? segK[g] + sp.rel : sp.k);
+      if ((lead && tm < T[wS]) || (tail && wE >= 0 && tm > T[wE])) k = Math.min(k, segK[g] - 0.5);   // hidden here: under its host line
       sk.push(k);
     }
-    // only the run itself is drawn, from where it surfaces to where it goes under again
-    const ix = t => { let a = 0, b = ts.length - 1; while (b - a > 1) { const h = (a + b) >> 1; if (ts[h] < t) a = h; else b = h; } return Math.abs(ts[a] - t) <= Math.abs(ts[b] - t) ? a : b; };
-    const qS = lead ? ix(T[wS]) : 0, qE = tail && wE >= 0 ? ix(T[wE]) : ts.length - 1; if (qE - qS < 1) return;
+    // where the line is hidden on a bundle it lies exactly under another line, so it is drawn there too, underneath: where it
+    // surfaces it comes out from under that line, and where it goes under it slips back beneath it - no loose ends. Only as
+    // far as it takes to be well under it, though: further on, that line may itself move over for another junction
+    let t0 = 0, t1 = T[m - 1];
+    if (lead) { let e = T[wS]; const jj = jt.find(x => Math.abs(x.t0 - T[wS]) < 1); if (jj) e -= jj.a; for (const j of jumps) if (j.i === wS) e = Math.min(e, j.a); if (zA[wS] != null) e = Math.min(e, zA[wS]); t0 = Math.max(0, e - 20); }
+    if (tail && wE >= 0) { let e = T[wE]; const jj = jt.find(x => Math.abs(x.t0 - T[wE]) < 1); if (jj) e += jj.b; for (const j of jumps) if (j.i === wE) e = Math.max(e, j.b); if (zB[wE] != null) e = Math.max(e, zB[wE]); t1 = Math.min(T[m - 1], e + 20); }
+    let qS = 0, qE = sk.length; while (qS < sk.length - 1 && ts[qS + 1] <= t0) qS++; while (qE > qS + 1 && ts[qE - 1] >= t1) qE--;
     let a = qS;
     for (let q = qS + 1; q <= qE; q++) if (q === qE || sk[q] !== sk[a]) { out.push({s, k: sk[a], xy: o.slice(2 * a, 2 * q + 2)}); a = q; }
   }
@@ -1528,7 +1681,8 @@ function renderFrame(ops, fr, ctx) {
     const ln = lane(t.c), on = new Set(t.c.order.filter(s => (ln.top.has(s) || s === ctx.focus) && !hidS.has(s))); if (!on.size) return null;
     const sp = sty.spacing, R = (ln.k + 2) * sp / 2 + 4, maxD = Math.min(600, 450 / fr.mpp);
     // judged on the lines as they show on this stretch: one passing underneath to change place doesn't count
-    const k0 = t.c.order.length, at = d => { const q = along(g.oxy, t.start, d); return q && pillAt(q[0], q[1], q[2], q[3], R, on, stop, [0], k0 - 0.25); };
+    const k0 = t.c.order.length, all = new Set(t.c.order.filter(s => !hidS.has(s)));
+    const at = (d, wide) => { const q = along(g.oxy, t.start, d); return q && (wide ? pillAt(q[0], q[1], q[2], q[3], R + 4 * sp, all, stop, [0], k0 - 0.3) : pillAt(q[0], q[1], q[2], q[3], R, on, stop, [0], k0 - 0.2)); };
     const even = p => {                               // every line there, evenly spaced: none peeling off, closing up or crossing
       if (!p || !p.touching) return false;
       const here = new Set(); for (const g of p.near) { const q = segPt(p.x, p.y, g[1], g[2], g[3], g[4]); if (Math.hypot(q[0] - p.x, q[1] - p.y) < R + 80) here.add(g[0]); }   // incl. any already peeling away
@@ -1539,10 +1693,11 @@ function renderFrame(ops, fr, ctx) {
     };
     for (let d = 0; d <= maxD; d += 2) {
       if (!even(at(d))) continue;
-      const p = at(Math.min(maxD, d + 2 * r + 2)); if (!even(p)) continue;   // clear of the fork by the marker's own width
+      const dd = Math.min(maxD, d + 2 * r + 2); if (!even(at(dd))) continue;   // clear of the fork by the marker's own width
+      const p = at(dd, true);                         // and across any line already spreading out there, just under the others
       p.near = drawnNear(stop, p.x, p.y, R + linkReach);
-      p.touching = new Map([...t.c.order.map(s => [s, 0]), ...p.touching]);   // lines hidden on this stretch run under the marker too: no connector out to where they reappear
-      p.cover = t.c.order.filter(s => !on.has(s));
+      p.cover = t.c.order.filter(s => !on.has(s) && !(p.touching && p.touching.has(s)));
+      p.touching = new Map([...t.c.order.map(s => [s, 0]), ...(p.touching || [])]);   // lines hidden on this stretch run under the marker too: no connector out to where they reappear
       return p;
     }
     return null;
