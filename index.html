@@ -439,22 +439,27 @@ function chainBias(net, N = Infinity, hid = NOHID) {
       for (let b = 0; b < idx.length; b++) rows[idx[a]].set(idx[b], (rows[idx[a]].get(idx[b]) || 0) + w * coef[a] * coef[b]);
     }
   };
-  const pos = (c, s) => lanes(net, c, N, hid).pos.get(s), shown = (c, s) => lanes(net, c, N, hid).top.has(s);
+  const pos = (c, s) => lanes(net, c, N, hid).pos.get(s), shown = (c, s) => lanes(net, c, N, hid).top.has(s), J = [];
   for (const w of net.walks) for (let i = 1; i < w.trav.length; i++) {
     const ta = w.trav[i - 1], tb = w.trav[i], A = C[ta.c], B = C[tb.c]; if (A.fb || B.fb || A === B || !shown(A, w.s) || !shown(B, w.s)) continue;
     const sa = ta.fwd ? 1 : -1, sb = tb.fwd ? 1 : -1;      // seen from the train, the line stays put: sa*(pos_A + x_A) = sb*(pos_B + x_B)
-    add([2 * A.id + (ta.fwd ? 1 : 0), 2 * B.id + (tb.fwd ? 0 : 1)], [sa, -sb], sb * pos(B, w.s) - sa * pos(A, w.s), 1);
+    J.push({idx: [2 * A.id + (ta.fwd ? 1 : 0), 2 * B.id + (tb.fwd ? 0 : 1)], coef: [sa, -sb], t: sb * pos(B, w.s) - sa * pos(A, w.s), w: 1});
   }
-  for (const c of C) {
-    let L = 0; for (let i = 1; i < c.nodes.length; i++) L += Math.hypot(net.X[c.nodes[i]] - net.X[c.nodes[i - 1]], net.Y[c.nodes[i]] - net.Y[c.nodes[i - 1]]);
-    add([2 * c.id], [1], 0, 0.05); add([2 * c.id + 1], [1], 0, 0.05);
-    add([2 * c.id, 2 * c.id + 1], [1, -1], 0, Math.min(4, Math.pow(400 / Math.max(L, 1), 2)));
-  }
-  const x = new Float64Array(n);
-  for (let it = 0; it < 500; it++) for (let i = 0; i < n; i++) {
-    let s = g[i], dii = 0;
-    for (const [j, v] of rows[i]) { if (j === i) dii = v; else s -= v * x[j]; }
-    x[i] = dii ? s / dii : 0;
+  const lenOf = c => { let L = 0; for (let i = 1; i < c.nodes.length; i++) L += Math.hypot(net.X[c.nodes[i]] - net.X[c.nodes[i - 1]], net.Y[c.nodes[i]] - net.Y[c.nodes[i - 1]]); return L; };
+  const tie = C.map(c => Math.min(4, Math.pow(400 / Math.max(lenOf(c), 1), 2))), x = new Float64Array(n);
+  // weighted least squares, then again with less weight on any line that would still have to step more than half a line
+  // over: such a line has to cross anyway, so rather than every line beside it shifting part of the way, they stay put
+  // and it alone moves across (a loop service where its two branches part, say)
+  for (let pass = 0; pass < 4; pass++) {
+    for (const r of rows) r.clear(); g.fill(0);
+    for (const j of J) add(j.idx, j.coef, j.t, j.w);
+    C.forEach((c, k) => { add([2 * c.id], [1], 0, 0.05); add([2 * c.id + 1], [1], 0, 0.05); add([2 * c.id, 2 * c.id + 1], [1, -1], 0, tie[k]); });
+    for (let it = 0; it < (pass ? 250 : 500); it++) for (let i = 0; i < n; i++) {
+      let s = g[i], dii = 0;
+      for (const [j, v] of rows[i]) { if (j === i) dii = v; else s -= v * x[j]; }
+      x[i] = dii ? s / dii : 0;
+    }
+    for (const j of J) j.w = 1 / Math.max(1, Math.abs(j.coef[0] * x[j.idx[0]] + j.coef[1] * x[j.idx[1]] - j.t) / 0.5);
   }
   const res = C.map(c => { const lim = c.order.length / 2 + 4, cl = v => Math.max(-lim, Math.min(lim, v)); return [cl(x[2 * c.id]), cl(x[2 * c.id + 1])]; });
   cache.set(ck, res); return res;
@@ -827,7 +832,7 @@ function buildNetwork(input, proj) {
         const aF = ss > 0 ? a.fwd : !a.fwd, bF = sT > 0 ? b.fwd : !b.fwd;
         if (a.c === b.c && aF === bF) { is += ss; it += sT; cur = C[a.c]; curF = aF; continue; }
         const din = arrive(cur, curF), x = ang(din, depart(C[a.c], aF)), y = ang(din, depart(C[b.c], bF));
-        if (Math.abs(x - y) < 1e-3) break;
+        if (Math.abs(x - y) < 1e-3 || Math.abs(x) > 2.6 || Math.abs(y) > 2.6) break;   // the same way, or one of them turns back (reverses): look the other way
         return (x > y) === (dir > 0) ? -1 : 1;
       }
     }
@@ -1132,30 +1137,44 @@ function renderFrame(ops, fr, ctx) {
      the bundles on both sides, so it passes under them. Pieces carry the size of their bundle: smaller ones go underneath. */
   function servicePieces() {
     const out = [];
+    // a line hidden on the bundle before or after a run (zoomed out, under a longer line there) still comes in along its host
+    // line, unseen, so where it surfaces it peels away from that line the way any branch does
     for (const w of net.walks) {
-      let run = [];
+      let run = [], lead = null;
       for (const t of w.trav) {
-        const g = geo.get(t.c), show = g && !g.c.fb && !hidS.has(w.s) && (w.s === ctx.focus || lane(g.c).top.has(w.s));
-        if (!show) { if (run.length) emitRun(w.s, run, out); run = []; continue; }
+        const g = geo.get(t.c), real = g && !g.c.fb && !hidS.has(w.s), show = real && (w.s === ctx.focus || lane(g.c).top.has(w.s));
+        if (!show) { if (run.length) emitRun(w.s, run, out, lead, real ? t : null); run = []; lead = real ? t : null; continue; }
+        if (run.length && run[run.length - 1].c === t.c) { emitRun(w.s, run, out, lead, null); run = []; lead = null; }   // the train reverses: the line ends there and starts again, on the same side
         run.push(t);
       }
-      if (run.length) emitRun(w.s, run, out);
+      if (run.length) emitRun(w.s, run, out, lead, null);
     }
     for (const p of out) p.bb = bbox(p.xy);
     return out;
   }
-  function emitRun(s, run, out) {
+  function emitRun(s, run, out, lead, tail) {
     const spx = sty.spacing, V = [], SG = [];         // points of the track through the run (offset in/out, half-width of the bundle there) and the stretches between
-    for (const t of run) {
+    const LM = 1.5 * 200 / fr.mpp, seq = [...(lead ? [lead] : []), ...run, ...(tail ? [tail] : [])];   // lead/tail: only the ~300 m next to the run, never drawn
+    for (const t of seq) {
       const g = geo.get(t.c), c = g.c, xy = g.xy, u = g.u, n = xy.length / 2, b = bias[c.id], ln = lane(c);
       const k = s === ctx.focus ? 1e6 : c.order.length, ps = ln.pos.get(s), sg = t.fwd ? 1 : -1;   // layers: smaller bundles under bigger, the picked service on top
-      for (let q = 0; q < n; q++) {
+      if (ps === undefined) return;
+      let q0 = 0, q1 = n - 1;                         // the part of the track to follow
+      if (t === lead || t === tail) {                 // just the end next to the run
+        const near = t === lead ? (t.fwd ? n - 1 : 0) : (t.fwd ? 0 : n - 1); let acc = 0, far = near;
+        for (let j = near, st = near === 0 ? 1 : -1; j + st >= 0 && j + st < n && acc < LM; j += st) { acc += Math.hypot(xy[2 * (j + st)] - xy[2 * j], xy[2 * (j + st) + 1] - xy[2 * j + 1]); far = j + st; }
+        const lo = Math.min(near, far), hi = Math.max(near, far);   // in walk order
+        if (t.fwd) { q0 = lo; q1 = hi; } else { q0 = n - 1 - hi; q1 = n - 1 - lo; }
+      }
+      for (let q = q0; q <= q1; q++) {
+        if (q === q0 && t === run[0] && V.length) V[V.length - 1].runS = true;   // where the visible line will start
+        if (q === q0 && t === tail && V.length) V[V.length - 1].runE = true;     // and end
         const i = t.fwd ? q : n - 1 - q, x = xy[2 * i], y = xy[2 * i + 1], bb = b[0] + (b[1] - b[0]) * u[i];
         const d = (ps + bb) * spx * sg, hw = (ln.k / 2 + Math.abs(bb) + 0.5) * spx, last = V[V.length - 1];
-        if (q === 0 && last) {
-          if (Math.hypot(last.x - x, last.y - y) < 0.75) { last.dOut = d; last.hw = Math.max(last.hw, hw); continue; }   // a junction
+        if (q === q0 && last) {
+          if (Math.hypot(last.x - x, last.y - y) < 0.75) { last.dOut = d; last.hw = Math.max(last.hw, hw); last.jn = true; continue; }   // a junction
           SG.push({k: Math.min(SG[SG.length - 1].k, k) - 0.5, link: true});                                               // a short link across a station
-        } else if (q > 0) SG.push({k, link: false});
+        } else if (q > q0) SG.push({k, link: false});
         V.push({x, y, dIn: d, dOut: d, hw});
       }
     }
@@ -1174,7 +1193,7 @@ function renderFrame(ops, fr, ctx) {
           for (let q = 0; q <= NF; q++) {
             const t = q / NF, w = 1 - t, after = q > NF / 2;
             W.push({x: w * w * x0 + 2 * w * t * v.x + t * t * x2, y: w * w * y0 + 2 * w * t * v.y + t * t * y2,
-              dIn: after ? v.dOut : v.dIn, dOut: q >= NF / 2 ? v.dOut : v.dIn, hw: v.hw});
+              dIn: after ? v.dOut : v.dIn, dOut: q >= NF / 2 ? v.dOut : v.dIn, hw: v.hw, jn: v.jn && q === NF / 2, runS: v.runS && q === NF / 2, runE: v.runE && q === NF / 2});
             S2.push({k: q <= NF / 2 ? SG[i - 1].k : SG[i].k, link: false});
           }
           continue;
@@ -1182,19 +1201,55 @@ function renderFrame(ops, fr, ctx) {
       }
       W.push(v); S2.push(SG[i - 1]);
     }
-    const P = [], dIn = [], dOut = [], segK = S2.map(g => g.k), links = [];
-    for (const v of W) { P.push(v.x, v.y); dIn.push(v.dIn); dOut.push(v.dOut); }
+    const P = [], dIn = [], dOut = [], segK = S2.map(g => g.k), links = [], jv = []; let wS = 0, wE = -1;
+    for (const v of W) { if (v.jn) jv.push(P.length / 2); if (v.runS) wS = P.length / 2; if (v.runE) wE = P.length / 2; P.push(v.x, v.y); dIn.push(v.dIn); dOut.push(v.dOut); }
     S2.forEach((g, j) => { if (g.link) links.push(j); });
     const m = P.length / 2; if (m < 2) return;
     const T = new Float64Array(m); for (let i = 1; i < m; i++) T[i] = T[i - 1] + Math.hypot(P[2 * i] - P[2 * i - 2], P[2 * i + 1] - P[2 * i - 1]);
+    // junctions where this line turns off at an angle (a branch): no real track turns like that - tracks run side by side and
+    // part gradually - so from TA before the junction to TB after it the line will follow one smooth curve instead (below).
+    // In metres, so it looks the same at every zoom
+    const TA = 200, TB = 200, jt = [];               // the same each side, so a line drawn twice (once each way) gets the same curve both times
+    {
+      const pAt = t => { let a = 0, b = m - 1; while (b - a > 1) { const h = (a + b) >> 1; if (T[h] <= t) a = h; else b = h; } const f = T[b] > T[a] ? (t - T[a]) / (T[b] - T[a]) : 0; return [P[2 * a] + (P[2 * b] - P[2 * a]) * f, P[2 * a + 1] + (P[2 * b + 1] - P[2 * a + 1]) * f]; };
+      const dir = (a, b) => { const p = pAt(a), q = pAt(b); return Math.atan2(q[1] - p[1], q[0] - p[0]); };   // the track's turn, not a change of place
+      for (const i of jv) {
+        const t0 = T[i], a = Math.min(TA / fr.mpp, t0 - 2), b = Math.min(TB / fr.mpp, T[m - 1] - t0 - 2);
+        if (a < 4 || b < 4) continue;                // too small to see, or the line starts or ends right there
+        let th = Math.abs(dir(t0 + b / 6, t0 + b) - dir(t0 - a, t0 - a / 6)); if (th > Math.PI) th = 2 * Math.PI - th;
+        if (th >= 0.4 && th <= 1.9) jt.push({t0, a, b});   // not hardly a turn, nor doubling back
+      }
+    }
     const jumps = [];
     for (let i = 1; i < m - 1; i++) {
       const dl = dOut[i] - dIn[i]; if (Math.abs(dl) < 0.01) continue;
       const L = Math.min(56, Math.max(10, 2.6 * Math.abs(dl) + 8));
       jumps.push({i, dl, a: T[i] - L / 2, b: T[i] + L / 2, k: Math.abs(dl) >= 0.45 * spx ? Math.min(segK[i - 1], segK[i]) - 0.5 : null});
     }
+    // a line that has to move across the bundle where it also turns off (a loop service leaving by the other branch) moves
+    // across on the shared stretch, clear of the turn and under the others, then runs hidden under the line next to its new
+    // place until the two branches part - so it leaves the fork already tucked in beside the other lines of its branch. The
+    // shared stretch is the bigger bundle: before the junction or after it, depending on which way this train runs
+    for (const jj of jt) {
+      const jm = jumps.find(x => Math.abs(T[x.i] - jj.t0) < 1 && x.k != null); if (!jm) continue;
+      const L = jm.b - jm.a, i = jm.i;
+      if (segK[i - 1] >= segK[i]) { const e = jj.t0 - jj.a; jm.a = Math.max(0.5, e - L); jm.b = Math.max(jm.a + 1, e); }
+      else { const e = jj.t0 + jj.b; jm.b = Math.min(T[m - 1] - 0.5, e + L); jm.a = Math.min(jm.b - 1, e); }
+      jm.moved = true;
+    }
+    for (const jm of jumps) {                         // where a hidden line surfaces (or goes under), it changes place out of sight
+      if (jm.moved) continue;
+      const L = jm.b - jm.a;
+      if (lead && Math.abs(T[jm.i] - T[wS]) < 1) { jm.b = T[jm.i]; jm.a = Math.max(0.5, jm.b - L); }
+      else if (tail && wE >= 0 && Math.abs(T[jm.i] - T[wE]) < 1) { jm.a = T[jm.i]; jm.b = Math.min(T[m - 1] - 0.5, jm.a + L); }
+    }
     const tq = Array.from(T);                         // the points of the track, plus one every ~2.5 px inside each ease
     for (const j of jumps) { const a = Math.max(0, j.a), b = Math.min(T[m - 1], j.b), n = Math.max(2, Math.ceil((b - a) / 2.5)); for (let q = 0; q <= n; q++) tq.push(a + (b - a) * q / n); }
+    for (const j of jt) {                             // points along the curve-to-be, and a few just outside it for its ends' directions
+      const lo = j.t0 - j.a, hi = j.t0 + j.b, n = Math.ceil((hi - lo) / Math.max(2.5, (hi - lo) / 90));
+      for (let q = 0; q <= n; q++) tq.push(lo + (hi - lo) * q / n);
+      for (const d of [2, 4, 6]) { if (lo - d > 0) tq.push(lo - d); if (hi + d < T[m - 1]) tq.push(hi + d); }
+    }
     tq.sort((p, q) => p - q);
     const ts = []; for (const t of tq) if (!ts.length || t - ts[ts.length - 1] > 0.05) ts.push(t);
     const smooth = v => v <= 0 ? 0 : v >= 1 ? 1 : v * v * (3 - 2 * v), segAt = (t, from) => { let g = from; while (g < m - 2 && t > T[g + 1]) g++; return g; };
@@ -1204,7 +1259,10 @@ function renderFrame(ops, fr, ctx) {
       const t0 = T[g], t1 = T[g + 1], f = t1 > t0 ? Math.min(1, Math.max(0, (t - t0) / (t1 - t0))) : 0;
       cxy.push(P[2 * g] + (P[2 * g + 2] - P[2 * g]) * f, P[2 * g + 1] + (P[2 * g + 3] - P[2 * g + 1]) * f);
       let d = dOut[g] + (dIn[g + 1] - dOut[g]) * f;
-      for (const j of jumps) if (t > j.a && t < j.b) { const w = smooth((t - j.a) / (j.b - j.a)); d += g < j.i ? j.dl * w : -j.dl * (1 - w); }
+      for (const j of jumps) {                        // eased across [a, b] - around its junction, or moved to one side of it
+        const w = t <= j.a ? 0 : t >= j.b ? 1 : smooth((t - j.a) / (j.b - j.a));
+        if (g < j.i) d += j.dl * w; else d -= j.dl * (1 - w);
+      }
       dd.push(d);
     }
     let o = offsetLineVar(cxy, dd);
@@ -1222,14 +1280,37 @@ function renderFrame(ops, fr, ctx) {
         o[2 * q + 1] = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3;
       }
     }
+    // and there, the curve: a cubic from the line's own point and direction TA before the junction to its point and direction
+    // TB after, with arc-like handles - the branch leaves the bundle at a shallow angle, inside the corner, and any wobble in
+    // the track just past the junction goes too. A line that also moves across the bundle there passes under the others
+    for (const j of jt) {
+      const idx = t => { let a = 0, b = ts.length - 1; while (b - a > 1) { const h = (a + b) >> 1; if (ts[h] < t) a = h; else b = h; } return ts[a] >= t ? a : b; };
+      const qa = idx(j.t0 - j.a), qb = idx(j.t0 + j.b); if (qa < 1 || qb > ts.length - 2 || qb - qa < 3) continue;
+      const pa = Math.min(qa - 1, idx(ts[qa] - 4)), pb = Math.max(qb + 1, idx(ts[qb] + 4)), ax = o[2 * qa], ay = o[2 * qa + 1], bx = o[2 * qb], by = o[2 * qb + 1];
+      let tax = ax - o[2 * pa], tay = ay - o[2 * pa + 1], tbx = o[2 * pb] - bx, tby = o[2 * pb + 1] - by;
+      const la = Math.hypot(tax, tay), lb = Math.hypot(tbx, tby); if (!la || !lb) continue;
+      tax /= la; tay /= la; tbx /= lb; tby /= lb;
+      const hl = 0.36 * Math.hypot(bx - ax, by - ay), x1 = ax + tax * hl, y1 = ay + tay * hl, x2 = bx - tbx * hl, y2 = by - tby * hl;
+      for (let q = qa + 1; q < qb; q++) {
+        const u = (ts[q] - ts[qa]) / (ts[qb] - ts[qa]), v = 1 - u;
+        o[2 * q] = v * v * v * ax + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * bx;
+        o[2 * q + 1] = v * v * v * ay + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * by;
+      }
+      const jm = jumps.find(x => Math.abs(T[x.i] - j.t0) < 1 && x.k != null);   // it changes place in the bundle here
+      if (jm) { j.lo = ts[qa]; j.hi = ts[qb]; j.k = jm.k; }
+    }
     const sk = []; g = 0;
     for (let q = 1; q < ts.length; q++) {             // which bundle each stretch is drawn with
       const tm = (ts[q - 1] + ts[q]) / 2; g = segAt(tm, g);
       let k = segK[g]; for (const j of jumps) if (j.k != null && tm > j.a && tm < j.b) k = Math.min(k, j.k);
+      for (const j of jt) if (j.k != null && tm > j.lo && tm < j.hi) k = Math.min(k, j.k);
       sk.push(k);
     }
-    let a = 0;
-    for (let q = 1; q <= sk.length; q++) if (q === sk.length || sk[q] !== sk[a]) { out.push({s, k: sk[a], xy: o.slice(2 * a, 2 * q + 2)}); a = q; }
+    // only the run itself is drawn, from where it surfaces to where it goes under again
+    const ix = t => { let a = 0, b = ts.length - 1; while (b - a > 1) { const h = (a + b) >> 1; if (ts[h] < t) a = h; else b = h; } return Math.abs(ts[a] - t) <= Math.abs(ts[b] - t) ? a : b; };
+    const qS = lead ? ix(T[wS]) : 0, qE = tail && wE >= 0 ? ix(T[wE]) : ts.length - 1; if (qE - qS < 1) return;
+    let a = qS;
+    for (let q = qS + 1; q <= qE; q++) if (q === qE || sk[q] !== sk[a]) { out.push({s, k: sk[a], xy: o.slice(2 * a, 2 * q + 2)}); a = q; }
   }
   function drawPieces() {
     const hid = si => ctx.hidden && ctx.hidden.has(si), dimmed = si => ctx.focus != null && ctx.focus !== si;
@@ -1344,11 +1425,11 @@ function renderFrame(ops, fr, ctx) {
   }
   // on screen: the stretches of line drawn near a station for some services (pieces in colour, the bundle tracks in blue),
   // as segments [service, x0, y0, x1, y1] within R of (x, y)
-  const drawnNear = (rel, x, y, R) => {
+  const drawnNear = (rel, x, y, R, minK = -Infinity) => {   // minK: leave out stretches drawn under smaller bundles than this
     const out = [], box = [x - R, y - R, x + R, y + R];
     const take = (si, xy) => { for (let i = 2; i < xy.length; i += 2) { const x0 = xy[i - 2], y0 = xy[i - 1], x1 = xy[i], y1 = xy[i + 1];
       if (Math.max(x0, x1) >= box[0] && Math.min(x0, x1) <= box[2] && Math.max(y0, y1) >= box[1] && Math.min(y0, y1) <= box[3]) out.push([si, x0, y0, x1, y1]); } };
-    if (pieces) { for (const p of pieces) if (rel.has(p.s) && !(ctx.hidden && ctx.hidden.has(p.s)) && overlap(p.bb, box)) take(p.s, p.xy); }
+    if (pieces) { for (const p of pieces) if (rel.has(p.s) && p.k >= minK && !(ctx.hidden && ctx.hidden.has(p.s)) && overlap(p.bb, box)) take(p.s, p.xy); }
     else for (const g of geo.values()) {
       if (g.c.fb) continue;
       if (!g.bb) g.bb = bbox(g.xy);
@@ -1387,12 +1468,12 @@ function renderFrame(ops, fr, ctx) {
     }
     return out;
   }
-  function fancyPill(crs, a, x, y) {                 // a station marker across the lines that pass it, wherever the bundle sits
-    const b = a.cid != null ? bias[a.cid] : null; if (!a.dir || !b) return null;
-    const tx = a.dir[0], ty = a.dir[1], nx = -ty, ny = tx, off = (b[0] + (b[1] - b[0]) * a.cu) * sty.spacing;
-    const ex = x + nx * off, ey = y + ny * off, R = (lane(net.chains[a.cid]).k + 2) * sty.spacing / 2 + Math.max(4, 45 / fr.mpp);   // the bundle as shown, plus the easing
-    const stop = servedBy[crs] || new Set(), rel = new Set([...stop, ...(passedBy[crs] || [])]), near = drawnNear(rel, ex, ey, R + linkReach);
-    const cut = l => {                                // where each line crosses the cross-section l px along the track from the station
+  // a station marker across the lines in rel near (ex, ey), the track running (tx, ty): the nearest cross-section that
+  // catches the most stopping lines (where a bundle splits right at the station), within ls px along the track
+  const PILL_LS = [0, 2, -2, 4, -4, 6, -6, 9, -9, 12, -12, 16, -16, 20, -20];
+  function pillAt(ex, ey, tx, ty, R, rel, stop, ls, minK) {
+    const nx = -ty, ny = tx, near = drawnNear(rel, ex, ey, R + linkReach, minK);
+    const cut = l => {                                // where each line crosses the cross-section l px along the track
       const cx = ex + tx * l, cy = ey + ty * l, hits = new Map();
       for (const g of near) {
         const ax = g[1] - cx, ay = g[2] - cy, bx = g[3] - cx, by = g[4] - cy, la = ax * tx + ay * ty, lb = bx * tx + by * ty;
@@ -1403,8 +1484,8 @@ function renderFrame(ops, fr, ctx) {
       }
       return hits;
     };
-    let best = null;                                  // the nearest cross-section that catches the most stopping services (where a bundle splits right at the station)
-    for (const l of [0, 2, -2, 4, -4, 6, -6, 9, -9, 12, -12, 16, -16, 20, -20]) {
+    let best = null;
+    for (const l of ls || PILL_LS) {
       const hits = cut(l); let n = 0; for (const s of hits.keys()) if (stop.has(s)) n++;
       const score = n * 100 + hits.size - Math.abs(l) * 0.1; if (!best || score > best.score) best = {score, l, hits};
     }
@@ -1413,16 +1494,69 @@ function renderFrame(ops, fr, ctx) {
     const c = (lo + hi) / 2;
     return {x: ex + tx * best.l + nx * c, y: ey + ty * best.l + ny * c, h: (hi - lo) / 2, nx, ny, near, stop, touching: best.hits};
   }
+  function fancyPill(crs, a, x, y) {                 // a station marker across the lines that pass it, wherever the bundle sits
+    const b = a.cid != null ? bias[a.cid] : null; if (!a.dir || !b) return null;
+    const tx = a.dir[0], ty = a.dir[1], off = (b[0] + (b[1] - b[0]) * a.cu) * sty.spacing;
+    const R = (lane(net.chains[a.cid]).k + 2) * sty.spacing / 2 + Math.max(4, 45 / fr.mpp);   // the bundle as shown, plus the easing
+    const stop = servedBy[crs] || new Set(), rel = new Set([...stop, ...(passedBy[crs] || []), ...net.chains[a.cid].order]);   // every line on the station's own tracks, stopping or not
+    const p = pillAt(x - ty * off, y + tx * off, tx, ty, R, rel, stop), ln = lane(net.chains[a.cid]);
+    p.cover = net.chains[a.cid].order.filter(s => !ln.top.has(s) && s !== ctx.focus);   // hidden at this zoom under the lines it crosses
+    return p;
+  }
+  // a station right where its lines fork (Clapham Junction): the marker goes on the shared stretch just before the fork, at
+  // the nearest place where every line there still runs side by side, so one marker crosses them all and the fork stays clear
+  const along = (xy, fromStart, d) => {             // the point d px along a polyline from one end, and the way it runs there
+    const n = xy.length / 2; let acc = 0;
+    for (let k = 1; k < n; k++) {
+      const i0 = fromStart ? k - 1 : n - k, i1 = fromStart ? k : n - 1 - k;
+      const x0 = xy[2 * i0], y0 = xy[2 * i0 + 1], x1 = xy[2 * i1], y1 = xy[2 * i1 + 1], l = Math.hypot(x1 - x0, y1 - y0);
+      if (l && acc + l >= d) { const f = (d - acc) / l; return [x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, (x1 - x0) / l, (y1 - y0) / l]; }
+      acc += l;
+    }
+    return null;
+  };
+  if (fancy && !net.jn) {                            // junctions: nodes where three or more bundles end
+    const ends = new Map(); net.jn = new Map();
+    for (const c of net.chains) { if (c.fb) continue; for (const [u, st] of [[c.nodes[0], true], [c.nodes[c.nodes.length - 1], false]]) { let l = ends.get(u); if (!l) ends.set(u, l = []); l.push({c, start: st}); } }
+    for (const [u, l] of ends) if (l.length >= 3) net.jn.set(u, l.sort((p, q) => q.c.order.length - p.c.order.length));
+  }
+  function forkPill(crs, a, r) {
+    const stop = servedBy[crs]; if (!stop || a.bx == null) return null;
+    let J = null; for (const [u, l] of net.jn) if (Math.hypot(net.X[u] - a.bx, net.Y[u] - a.by) < 80 && l[0].c.id === a.cid) { J = l; break; }
+    if (!J || J.slice(1, 3).some(e => !e.c.order.some(s => stop.has(s)))) return null;   // a fork, with this station's trains on both branches
+    const t = J[0], g = geo.get(t.c.id); if (!g || !g.oxy) return null;
+    const ln = lane(t.c), on = new Set(t.c.order.filter(s => (ln.top.has(s) || s === ctx.focus) && !hidS.has(s))); if (!on.size) return null;
+    const sp = sty.spacing, R = (ln.k + 2) * sp / 2 + 4, maxD = Math.min(600, 450 / fr.mpp);
+    // judged on the lines as they show on this stretch: one passing underneath to change place doesn't count
+    const k0 = t.c.order.length, at = d => { const q = along(g.oxy, t.start, d); return q && pillAt(q[0], q[1], q[2], q[3], R, on, stop, [0], k0 - 0.25); };
+    const even = p => {                               // every line there, evenly spaced: none peeling off, closing up or crossing
+      if (!p || !p.touching) return false;
+      const here = new Set(); for (const g of p.near) { const q = segPt(p.x, p.y, g[1], g[2], g[3], g[4]); if (Math.hypot(q[0] - p.x, q[1] - p.y) < R + 80) here.add(g[0]); }   // incl. any already peeling away
+      if (p.touching.size < here.size) return false;
+      const v = [...p.touching.values()].sort((m, n) => m - n);
+      for (let i = 1; i < v.length; i++) { const d = v[i] - v[i - 1]; if (d > 1.35 * sp || d < 0.6 * sp) return false; }
+      return true;
+    };
+    for (let d = 0; d <= maxD; d += 2) {
+      if (!even(at(d))) continue;
+      const p = at(Math.min(maxD, d + 2 * r + 2)); if (!even(p)) continue;   // clear of the fork by the marker's own width
+      p.near = drawnNear(stop, p.x, p.y, R + linkReach);
+      p.touching = new Map([...t.c.order.map(s => [s, 0]), ...p.touching]);   // lines hidden on this stretch run under the marker too: no connector out to where they reappear
+      p.cover = t.c.order.filter(s => !on.has(s));
+      return p;
+    }
+    return null;
+  }
   for (const [crs, a] of Object.entries(net.anchors)) {
     let [x, y] = onLine(a); if (x < rect[0] - 2 || x > rect[2] + 2 || y < rect[1] - 2 || y > rect[3] + 2) continue;
     const served = servedBy[crs] && servedBy[crs].size, major = served && (MAJOR.includes(crs) || servedBy[crs].size >= 6);
     if (isView && sty.majorOnly && !major && !picked(crs)) continue;   // zoomed out: big stations only
     if (drop && drop.has(crs) && !picked(crs)) continue;
     const bw = a.k * sty.spacing / 2 + sty.mPad, m0 = major ? sty.mMajor : sty.mMin;
-    let r, h = 0, nx = 0, ny = 0, links = null;
+    let r, h = 0, nx = 0, ny = 0, links = null, cover = null;
     if (isView && sty.pill && served) {                // on screen: a fixed-size dot, stretched into a pill across the lines side by side
-      r = m0; const fp = fancy ? fancyPill(crs, a, x, y) : null;
-      if (fp) { x = fp.x; y = fp.y; h = fp.h > 0.4 * r ? fp.h : 0; nx = fp.nx; ny = fp.ny; }
+      r = m0; const fp = fancy ? forkPill(crs, a, r) || fancyPill(crs, a, x, y) : null;
+      if (fp) { x = fp.x; y = fp.y; h = fp.h > 0.4 * r ? fp.h : 0; nx = fp.nx; ny = fp.ny; cover = fp.cover || null; }
       else { h = a.dir && a.k > 1 ? (a.k - 1) * sty.spacing / 2 : 0; if (h > 0.4 * r) { nx = -a.dir[1]; ny = a.dir[0]; } else h = 0; }
       if (isView && sty.overview) {                   // one blue line: the dot on the nearest stretch of it that its services use
         let bd = Infinity, bq = null;
@@ -1435,7 +1569,8 @@ function renderFrame(ops, fr, ctx) {
       }
     } else r = !served ? sty.mMin * 0.75 : isView && ctx.focus != null ? m0 * 1.1 : Math.max(m0, bw);
     const rl = (isView && ctx.selCrs === crs ? r + 6 : r) + h;
-    marks.push(links && links.length ? {crs, x, y, r, rl, major, served, h, nx, ny, links} : {crs, x, y, r, rl, major, served, h, nx, ny});
+    const mk = {crs, x, y, r, rl, major, served, h, nx, ny}; if (links && links.length) mk.links = links; if (cover && cover.length) mk.cover = cover;   // cover: services hidden under the lines it crosses
+    marks.push(mk);
     grid.add([x - rl, y - rl, x + rl, y + rl], 'M', crs);
     if (links) for (const l of links) grid.add([Math.min(l[0], l[2]) - r, Math.min(l[1], l[3]) - r, Math.max(l[0], l[2]) + r, Math.max(l[1], l[3]) + r], 'M', crs);
   }
@@ -1443,18 +1578,22 @@ function renderFrame(ops, fr, ctx) {
   const foc = isView && ctx.focus != null ? (crs => !!(servedBy[crs] && servedBy[crs].has(ctx.focus))) : null;
   layer(ops, 'Stations', () => {
     const dimIf = (m, f) => { const d = foc && !foc(m.crs); if (d) ops.add('%op 0.28\n'); f(); if (d) ops.add('%op 1\n'); };
-    for (const m of marks.filter(m => !m.served)) dimIf(m, () => { ops.add(`q 1 1 1 rg ${hex3(COL.faint)} RG ${n2(sty.mStroke * 0.8)} w\n`); circle(ops, m.x, m.y, m.r); ops.add('B Q\n'); });
     const fill = m => isView && ctx.stationFill && ctx.stationFill[m.crs] ? hex3(ctx.stationFill[m.crs]) : '1 1 1';   // on screen: coloured by ticket area
+    const dot = (x, y, r, sw, ink, fl) => {         // a ring of width sw around radius r, filled
+      if (!isView) { ops.add(`q ${fl} rg ${ink} RG ${n2(sw)} w\n`); circle(ops, x, y, r); ops.add('B Q\n'); return; }
+      // on screen: two round-capped strokes, so the dot keeps its size while the drawing follows the map through a zoom
+      const x0 = Math.round(x * 100) / 100, y0 = Math.round(y * 100) / 100, p = `${x0} ${y0} m ${(x0 + 0.01).toFixed(2)} ${y0} l S`;
+      ops.add(`q 1 J ${ink} RG ${n2(2 * r + sw)} w ${p} ${fl} RG ${n2(2 * r - sw)} w ${p} Q\n`);
+    };
+    for (const m of marks.filter(m => !m.served)) dimIf(m, () => dot(m.x, m.y, m.r, sty.mStroke * 0.8, hex3(COL.faint), '1 1 1'));
     for (const m of marks.filter(m => m.served)) dimIf(m, () => {
-      const sw = m.major ? sty.mStrokeMajor : sty.mStroke;
-      const lk = (m.links || []).map(l => `${n2(l[0])} ${n2(l[1])} m ${n2(l[2])} ${n2(l[3])} l `).join('');   // connectors out to a separate platform
-      if (m.h) {                                      // pill: dark round-capped stroke, then a narrower white one on top
-        const seg = `${n2(m.x - m.nx * m.h)} ${n2(m.y - m.ny * m.h)} m ${n2(m.x + m.nx * m.h)} ${n2(m.y + m.ny * m.h)} l ${lk}S`;
-        ops.add(`q 1 J 1 j ${hex3(COL.ink)} RG ${n2(2 * m.r + sw)} w ${seg} ${fill(m)} RG ${n2(2 * m.r - sw)} w ${seg} Q\n`);
-      } else {
-        if (lk) ops.add(`q 1 J 1 j ${hex3(COL.ink)} RG ${n2(2 * m.r + sw)} w ${lk}S ${fill(m)} RG ${n2(2 * m.r - sw)} w ${lk}S Q\n`);
-        ops.add(`q ${fill(m)} rg ${hex3(COL.ink)} RG ${n2(sw)} w\n`); circle(ops, m.x, m.y, m.r); ops.add('B Q\n');
-      }
+      const sw = m.major ? sty.mStrokeMajor : sty.mStroke, L = m.links || [];
+      if (!isView || (!m.h && !L.length)) { dot(m.x, m.y, m.r, sw, hex3(COL.ink), fill(m)); return; }
+      // on screen: the pill (or dot) with any connectors out to a separate platform, as one shape: dark round-capped strokes
+      // first, then narrower ones in the fill colour on top
+      const sg = l => `${n2(l[0])} ${n2(l[1])} m ${n2(l[2])} ${n2(l[3])} l `, x0 = Math.round(m.x * 100) / 100, y0 = Math.round(m.y * 100) / 100;
+      const main = (m.h ? sg([m.x - m.nx * m.h, m.y - m.ny * m.h, m.x + m.nx * m.h, m.y + m.ny * m.h]) : `${x0} ${y0} m ${(x0 + 0.01).toFixed(2)} ${y0} l `) + L.map(sg).join('');
+      ops.add(`q 1 J 1 j ${hex3(COL.ink)} RG ${n2(2 * m.r + sw)} w ${main}S ${fill(m)} RG ${n2(2 * m.r - sw)} w ${main}S Q\n`);
     });
   });
 
@@ -2241,8 +2380,6 @@ function initMap() {
   L.control.scale({imperial: false}).addTo(map);
   map.attributionControl.addAttribution('Line geometry &copy; OpenStreetMap contributors (ODbL)');
   map.setView([51.0, -1.6], 8);
-  map.on('zoomend', onZoom);
-  onZoom();
   initLocate();
   initPanelToggle();
   initColourToggle();
@@ -2458,7 +2595,7 @@ const ramp = (z, pts) => {
 };
 let COLOURS = false, COLOUR_BTN = null;               // every service in its own colour (true) or one SWR-blue line (false)
 try { COLOURS = localStorage.getItem('swr-colours') === '1'; } catch (e) { /* private browsing: start with the blue line */ }
-let LIVE_MS = 14;                                     // redraw on every frame of a pinch or zoom animation when a full draw takes at most this long
+let LIVE_MS = 40;                                     // dragging past the drawing's margin redraws there and then when a full draw takes at most this long
 const EMPTY_BASE = {coast: [], parks: [], rivers: [], motorway: [], trunk: [], rail: [], places: []};
 let NET = null, NETIN = null, NETRES = null, NETLAYER = null, KMAX = 1;
 function netStyle(z) {
@@ -2472,13 +2609,16 @@ function netStyle(z) {
   const n = visN(z), w = ramp(z, LINE_W), sp = Math.min(w + ramp(z, LINE_GAP), ramp(z, BUNDLE_MAX) / Math.min(KMAX, n)), line = Math.min(w, sp + 0.35);
   return Object.assign(sty, {line, spacing: sp, casing: Math.max(sp, line + 0.8), overview: null, visN: n});
 }
+// The network is drawn on one canvas, a quarter of the view wider on every side. While the map zooms (pinch, buttons,
+// double-tap, wheel) the last drawing is played back every frame, moved and scaled to follow the map, with lines, dots and
+// names keeping their own size; a zoom animation draws the view it ends on before it starts, so nothing jumps at the end.
 const NetLayer = L.Layer.extend({
   onAdd(m) {
     const pane = m.getPane('net') || m.createPane('net');
     pane.style.zIndex = 450; pane.style.pointerEvents = 'none';
     this._c = L.DomUtil.create('canvas', 'net-canvas', pane);
     this._c.style.position = 'absolute'; this._c.style.left = '0'; this._c.style.top = '0'; this._c.style.transformOrigin = '0 0';
-    // invisible stand-in that rides Leaflet's own zoom transition, exactly like the tiles; the drawing copies it every frame
+    // invisible stand-in that rides Leaflet's own zoom transition, exactly like the tiles; the drawing follows it every frame
     this._px = L.DomUtil.create('div', 'leaflet-zoom-animated', pane);
     this._px.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;visibility:hidden;transform-origin:0 0';
     m.on('moveend zoomend resize viewreset', this.draw, this);
@@ -2491,20 +2631,50 @@ const NetLayer = L.Layer.extend({
     L.DomUtil.remove(this._c); L.DomUtil.remove(this._px);
     m.off('moveend zoomend resize viewreset', this.draw, this); m.off('zoom', this._onZoom, this); m.off('move', this._onMove, this); m.off('zoomanim', this._onAnim, this);
   },
-  draw() { cancelAnimationFrame(this._raf); this._dp = true; this._raf = requestAnimationFrame(() => { this._dp = false; cancelAnimationFrame(this._araf); renderNet(this); }); },
-  _live() { return this._ms !== undefined && this._ms <= LIVE_MS; },
-  _show(pos, s) {                                     // place the drawing; outside a zoom animation the stand-in mirrors it
-    L.DomUtil.setTransform(this._c, pos, s);
-    if (!this._map._animatingZoom) L.DomUtil.setTransform(this._px, pos, s);
+  draw(e) {                                           // after the map moved (e: Leaflet's event), or what to show changed (no e)
+    if (!(e && e.type)) this._force = true;
+    cancelAnimationFrame(this._raf); this._dp = true;
+    this._raf = requestAnimationFrame(() => {
+      this._dp = false; cancelAnimationFrame(this._araf); this._anim = null;
+      if (!this._force && this._fits()) { const p = this._at(); this._place(p.x, p.y, 1); return; }   // drawn already: the view a zoom animation ended on
+      this._force = false; renderNet(this);
+    });
   },
-  _onZoom(e) {                                        // pinch-zoom (and the last step of a zoom animation): the map moved without 'zoomanim'
+  _at() { const m = this._map; return m.project(this._st.nw, m.getZoom()).subtract(m.getPixelOrigin()); },   // the drawing's top-left now (layer point)
+  _fits() {                                           // is the last drawing exactly this view?
+    const m = this._map, st = this._st; if (!st || st.z !== m.getZoom()) return false;
+    const sz = m.getSize(); if (st.W !== sz.x + 2 * st.pad[0] || st.H !== sz.y + 2 * st.pad[1]) return false;
+    const p = this._at(), q = m.containerPointToLayerPoint([-st.pad[0], -st.pad[1]]);
+    return Math.abs(p.x - q.x) < 0.5 && Math.abs(p.y - q.y) < 0.5;
+  },
+  _covers(p, s) {                                     // does the drawing, at layer point p and scale s, still cover the view?
+    const m = this._map, st = this._st, a = m.containerPointToLayerPoint([0, 0]), sz = m.getSize();
+    return p.x <= a.x + 0.5 && p.y <= a.y + 0.5 && p.x + st.W * s >= a.x + sz.x - 0.5 && p.y + st.H * s >= a.y + sz.y - 0.5;
+  },
+  _place(x, y, s, under) {                            // show the last drawing with its top-left at layer point (x, y), scaled s (1: as drawn)
+    const m = this._map, st = this._st, c = this._c;
+    if (!m._animatingZoom) L.DomUtil.setTransform(this._px, L.point(x, y), s);   // the stand-in mirrors it, so a zoom animation starts from here
+    if (Math.abs(s - 1) < 1e-6 && !under) {           // as drawn: just move the canvas
+      if (this._xf) { playOps(c, this._cmds, st, null); this._xf = null; }
+      L.DomUtil.setTransform(c, L.point(x, y), 1); return;
+    }
+    // otherwise the canvas stays put over the view and the drawing is played back inside it, moved and scaled
+    const tl = m.containerPointToLayerPoint([-st.pad[0], -st.pad[1]]), xf = {s, x: x - tl.x, y: y - tl.y};
+    L.DomUtil.setTransform(c, tl, 1); this._xf = xf;
+    const gap = xf.x > 0 || xf.y > 0 || xf.x + st.W * s < st.W || xf.y + st.H * s < st.H;   // zooming in, the new drawing starts smaller than the view: the old one fills in round it
+    playOps(c, this._cmds, st, xf, under && gap ? {cmds: under.cmds, st: under.st, xf: {s: under.s, x: under.x - tl.x, y: under.y - tl.y}, hole: [xf.x, xf.y, st.W * s, st.H * s]} : null);
+  },
+  _onZoom(e) {                                        // pinch-zoom, flyTo, a zoom without animation, the last step of a zoom animation
     const m = this._map, st = this._st; if (!st || m._animatingZoom) return;
-    cancelAnimationFrame(this._araf);
-    if ((e.pinch || e.flyTo) && this._live()) { renderNet(this); return; }
-    this._show(m.latLngToLayerPoint(st.nw), m.getZoomScale(m.getZoom(), st.z));
+    cancelAnimationFrame(this._araf); this._anim = null;
+    const s = m.getZoomScale(m.getZoom(), st.z), p = this._at();
+    if (e.pinch || e.flyTo) {                         // follow the fingers; draw afresh when the margins run out or the zoom has moved 3/4 of a level
+      if (this._covers(p, s) && Math.abs(Math.log2(s)) <= 0.75) this._place(p.x, p.y, s); else renderNet(this);
+    } else if (Math.abs(s - 1) < 1e-6) this._place(p.x, p.y, 1);
+    else renderNet(this);                             // jumped to another zoom: draw it now
   },
   _onMove(e) {                                        // dragging far: redraw before blank margins show
-    if (e.pinch || e.flyTo || this._mraf || !this._st || this._map._animatingZoom || !this._live()) return;
+    if (e.pinch || e.flyTo || this._mraf || !this._st || this._map._animatingZoom || !(this._ms <= LIVE_MS)) return;
     this._mraf = requestAnimationFrame(() => {
       this._mraf = 0; const m = this._map, st = this._st; if (!m || !st || m._animatingZoom || this._dp) return;
       const s = m.getSize(), tl = m.containerPointToLayerPoint([-s.x * 0.05, -s.y * 0.05]), br = m.containerPointToLayerPoint([s.x * 1.05, s.y * 1.05]);
@@ -2514,32 +2684,32 @@ const NetLayer = L.Layer.extend({
   },
   _onAnim(e) {                                        // Leaflet's zoom animation (buttons, double-tap, wheel, the snap after a pinch)
     const m = this._map, st = this._st; if (!st) return;
+    // the stand-in rides the animation like the tiles, from where the drawing is now to where it ends up
     L.DomUtil.setTransform(this._px, m._latLngBoundsToNewLayerBounds(L.latLngBounds(st.nw, st.se), e.zoom, e.center).min, m.getZoomScale(e.zoom, st.z));
-    const ref = {nw: st.nw, z: st.z}, live = this._live();
-    cancelAnimationFrame(this._araf); cancelAnimationFrame(this._raf);
-    const step = () => {
-      if (!this._map || !m._animatingZoom) return;
-      const t = getComputedStyle(this._px).transform;
-      if (t && t !== 'none') {
-        const v = t.slice(t.indexOf('(') + 1, -1).split(',').map(Number), k = v.length === 16 ? {s: v[0], x: v[12], y: v[13]} : {s: v[0], x: v[4], y: v[5]};
-        if (k.s > 0) { if (live) renderNet(this, Object.assign(k, {ref})); else L.DomUtil.setTransform(this._c, L.point(k.x, k.y), k.s); }
-      }
-      this._araf = requestAnimationFrame(step);
-    };
-    this._araf = requestAnimationFrame(step);
+    cancelAnimationFrame(this._araf); cancelAnimationFrame(this._raf); this._dp = false; this._force = false;
+    const prev = {cmds: this._cmds, st};
+    renderNet(this, {z: e.zoom, origin: m._getNewPixelOrigin(e.center, e.zoom)});   // the view it ends on, drawn now
+    this._anim = {ref: st, prev: this._cmds !== prev.cmds ? prev : null};
+    const step = () => { if (!this._map || !m._animatingZoom) return; this._follow(); this._araf = requestAnimationFrame(step); };
+    this._follow(); this._araf = requestAnimationFrame(step);
+  },
+  _follow() {                                         // mid-animation: the stand-in shows where the old drawing would be now; the new one goes to match
+    const k = readXf(this._px), a = this._anim; if (!k || !a) return;
+    const m = this._map, st = this._st, r = Math.pow(2, st.z - a.ref.z), pn = m.project(st.nw, st.z), po = m.project(a.ref.nw, a.ref.z);
+    this._place(k.x + k.s * (pn.x / r - po.x), k.y + k.s * (pn.y / r - po.y), k.s / r, a.prev && {cmds: a.prev.cmds, st: a.prev.st, x: k.x, y: k.y, s: k.s});
   }
 });
-function renderNet(layer, anim) {
+function readXf(el) {                                 // an element's CSS transform as {x, y, s}
+  const t = getComputedStyle(el).transform; if (!t || t === 'none') return null;
+  const v = t.slice(t.indexOf('(') + 1, -1).split(',').map(Number), k = v.length === 16 ? {s: v[0], x: v[12], y: v[13]} : {s: v[0], x: v[4], y: v[5]};
+  return k.s > 0 ? k : null;
+}
+function renderNet(layer, to) {                       // to: the view a zoom animation ends on ({z, origin}), drawn for the caller to place
   const m = map, size = m.getSize(); if (!NET || !size.x || !size.y || !layer._c) return;
   const t0 = performance.now();
   const px0 = Math.round(size.x * 0.25), py0 = Math.round(size.y * 0.25), W = size.x + 2 * px0, H = size.y + 2 * py0;
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5), c = layer._c, tl = L.point(-px0, -py0), pos = m.containerPointToLayerPoint(tl);
-  let z, tlLL;
-  if (anim) {                                         // mid-animation: the view the tiles show right now, read off the stand-in's transform
-    const p = m.project(anim.ref.nw, anim.ref.z);
-    z = anim.ref.z + Math.log2(anim.s);
-    tlLL = m.unproject(L.point(p.x + (pos.x - anim.x) / anim.s, p.y + (pos.y - anim.y) / anim.s), anim.ref.z);
-  } else { z = m.getZoom(); tlLL = m.containerPointToLatLng(tl); }
+  const z = to ? to.z : m.getZoom(), tlLL = to ? m.unproject(to.origin.add(pos), z) : m.containerPointToLatLng(tl);
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); c.style.width = W + 'px'; c.style.height = H + 'px'; }
   const mpp = MERC_W / (256 * Math.pow(2, z)), p = merc(tlLL.lat, tlLL.lng), E0 = p[0], N0 = p[1] - H * mpp;
   const fr = {kind: 'view', x: 0, y: 0, w: W, h: H, mpp, E0, N0, ext: [E0, N0, E0 + W * mpp, N0 + H * mpp], scale: 0};
@@ -2549,10 +2719,10 @@ function renderNet(layer, anim) {
   NETRES = SWRPDF.renderFrame(ops, fr, ctx);
   Object.assign(NETRES, {sty, pad: [px0, py0], H});
   const t1 = performance.now();
-  paintOps(c, ops.str(), H, dpr);
+  layer._cmds = compileOps(ops.str());
+  layer._st = {nw: tlLL, se: m.unproject(m.project(tlLL, z).add([W, H]), z), z, W, H, dpr, pad: [px0, py0]};
+  if (!to) { playOps(c, layer._cmds, layer._st, null); layer._xf = null; layer._place(pos.x, pos.y, 1); }
   layer._split = [t1 - t0, performance.now() - t1];
-  layer._st = {nw: tlLL, se: m.unproject(m.project(tlLL, z).add([W, H]), z), z};
-  layer._show(pos, 1);
   layer._ms = performance.now() - t0;
 }
 function netObstacles(px0, py0, H) {                  // map controls, so labels keep clear of them
@@ -2563,63 +2733,97 @@ function netObstacles(px0, py0, H) {                  // map controls, so labels
   }
   return out;
 }
-/* PDF content stream -> canvas (the renderer writes PDF drawing operators; this plays them back) */
+/* PDF content stream -> canvas. The renderer writes PDF drawing operators; compileOps reads them once into canvas calls
+   and playOps plays those back: as drawn, or moved and scaled (xf) to follow the map mid-zoom. Growing, line widths, dots
+   and text keep their own size (the lines of a bundle draw apart a little); shrinking, they shrink with it, so the lines
+   of a bundle never pile up on each other */
 const CP_INV = (() => { const o = {}; for (const [cp, b] of Object.entries(SWRPDF.CP1252)) o[b] = String.fromCharCode(+cp); return o; })();
 function pdfStr(t) { let o = ''; for (let i = 1; i < t.length - 1; i++) { let c = t.charCodeAt(i); if (c === 92) c = t.charCodeAt(++i); o += c >= 128 && c < 160 ? (CP_INV[c] || '?') : String.fromCharCode(c); } return o; }
 const CAPS = ['butt', 'round', 'square'], JOINS = ['miter', 'round', 'bevel'], RGBC = new Map();
 const rgbOf = (r, gg, b) => { const k = r + ' ' + gg + ' ' + b; let v = RGBC.get(k); if (!v) RGBC.set(k, v = `rgb(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)})`); return v; };
 const NET_FONT = 'Helvetica, Arial, "Liberation Sans", Arimo, sans-serif';
-function paintOps(cv, str, H, dpr, pre) {
-  const g = cv.getContext('2d'), up = () => g.setTransform(dpr, 0, 0, -dpr, 0, H * dpr);
-  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, cv.width, cv.height);
-  if (pre) try { pre(g); } catch (e) {               // whatever goes wrong underneath, the lines still get drawn
-    if (!paintOps.warned) { paintOps.warned = true; console.warn('Underlay not drawn:', e); }
-    g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
-  }
-  up(); g.beginPath(); g.setLineDash([]); g.lineCap = 'butt'; g.lineJoin = 'miter'; g.lineWidth = 1;
-  const re = /\((?:\\.|[^\\)])*\)|\[[^\]]*\]|%[^\n]*|[^\s()[\]%]+/g, a = [];
-  let mt, clip = false, font = '/F1', size = 10, fkey = '', tr = 0, tx = 0, ty = 0;
+function compileOps(str) {
+  const re = /\((?:\\.|[^\\)])*\)|\[[^\]]*\]|%[^\n]*|[^\s()[\]%]+/g, a = [], out = [];
+  let mt, path = null, bb = null, clip = false, font = '/F1', size = 10, tr = 0, tx = 0, ty = 0;
+  const P = () => path || (path = new Path2D());
+  const ext = (x, y) => { if (!bb) bb = [x, y, x, y]; else { if (x < bb[0]) bb[0] = x; else if (x > bb[2]) bb[2] = x; if (y < bb[1]) bb[1] = y; else if (y > bb[3]) bb[3] = y; } };
   while ((mt = re.exec(str))) {
     const t = mt[0], c = t.charCodeAt(0);
     if ((c >= 48 && c <= 57) || c === 45 || c === 46) { a.push(+t); continue; }
     if (c === 40 || c === 47) { a.push(t); continue; }
     if (c === 91) { const q = t.slice(1, -1).trim(); a.push(q ? q.split(/\s+/).map(Number) : []); continue; }
-    if (c === 37) { if (t.startsWith('%op')) g.globalAlpha = +t.slice(3); continue; }
+    if (c === 37) { if (t.startsWith('%op')) out.push(['a', +t.slice(3)]); continue; }
     switch (t) {
-      case 'q': g.save(); break;
-      case 'Q': g.restore(); fkey = ''; break;
-      case 'm': g.moveTo(a[0], a[1]); break;
-      case 'l': g.lineTo(a[0], a[1]); break;
-      case 'c': g.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
-      case 'h': g.closePath(); break;
-      case 're': g.rect(a[0], a[1], a[2], a[3]); break;
+      case 'q': case 'Q': case 'ET': out.push([t]); break;
+      case 'm': P().moveTo(a[0], a[1]); ext(a[0], a[1]); break;
+      case 'l': P().lineTo(a[0], a[1]); ext(a[0], a[1]); break;
+      case 'c': P().bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); ext(a[0], a[1]); ext(a[2], a[3]); ext(a[4], a[5]); break;
+      case 'h': if (path) path.closePath(); break;
+      case 're': P().rect(a[0], a[1], a[2], a[3]); ext(a[0], a[1]); ext(a[0] + a[2], a[1] + a[3]); break;
       case 'W': clip = true; break;
-      case 'n': if (clip) { g.clip(); clip = false; } g.beginPath(); break;
-      case 'S': g.stroke(); g.beginPath(); break;
-      case 'f': g.fill(); g.beginPath(); break;
-      case 'f*': g.fill('evenodd'); g.beginPath(); break;
-      case 'B': g.fill(); g.stroke(); g.beginPath(); break;
-      case 'RG': g.strokeStyle = rgbOf(a[0], a[1], a[2]); break;
-      case 'rg': g.fillStyle = rgbOf(a[0], a[1], a[2]); break;
-      case 'w': g.lineWidth = a[0]; break;
-      case 'J': g.lineCap = CAPS[a[0]] || 'butt'; break;
-      case 'j': g.lineJoin = JOINS[a[0]] || 'miter'; break;
-      case 'd': g.setLineDash(a[0] || []); g.lineDashOffset = a[1] || 0; break;
+      case 'n': if (clip && path) out.push(['W', path]); clip = false; path = null; bb = null; break;
+      case 'S': case 'f': case 'f*': case 'B': if (path) out.push([t, path, bb]); path = null; bb = null; break;
+      case 'RG': out.push(['RG', rgbOf(a[0], a[1], a[2])]); break;
+      case 'rg': out.push(['rg', rgbOf(a[0], a[1], a[2])]); break;
+      case 'w': out.push(['w', a[0]]); break;
+      case 'J': out.push(['J', CAPS[a[0]] || 'butt']); break;
+      case 'j': out.push(['j', JOINS[a[0]] || 'miter']); break;
+      case 'd': out.push(['d', a[0] || [], a[1] || 0]); break;
       case 'Tf': font = a[0]; size = a[1]; break;
       case 'Tr': tr = a[0]; break;
       case 'Tm': tx = a[4]; ty = a[5]; break;
-      case 'Tj': {
-        const k = font + size;
-        if (k !== fkey) { g.font = (font === '/F3' ? 'italic ' : '') + (font === '/F2' ? 'bold ' : '') + size + 'px ' + NET_FONT; fkey = k; }
-        g.setTransform(dpr, 0, 0, dpr, tx * dpr, (H - ty) * dpr);
-        if (tr === 1) g.strokeText(pdfStr(a[0]), 0, 0); else g.fillText(pdfStr(a[0]), 0, 0);
-        break;
-      }
-      case 'ET': up(); break;
+      case 'Tj': out.push(['T', (font === '/F3' ? 'italic ' : '') + (font === '/F2' ? 'bold ' : '') + size + 'px ' + NET_FONT, pdfStr(a[0]), tx, ty, tr === 1, size]); break;
     }
     a.length = 0;
   }
-  g.globalAlpha = 1;
+  return out;
+}
+const XF0 = {s: 1, x: 0, y: 0};
+function playOps(cv, cmds, st, xf, under) {           // st: the drawing's size (W, H) and dpr; under: an older drawing to show round a hole
+  const g = cv.getContext('2d'), dpr = st.dpr;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, cv.width, cv.height);
+  if (under) {
+    g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const h = under.hole, p = new Path2D(); p.rect(0, 0, st.W, st.H); p.rect(h[0], h[1], h[2], h[3]); g.clip(p, 'evenodd');
+    play(g, under.cmds, under.st.H, dpr, under.xf, st.W, st.H); g.restore();
+  }
+  play(g, cmds, st.H, dpr, xf || XF0, st.W, st.H);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+}
+function play(g, cmds, H, dpr, xf, CW, CH) {          // the drawing with its top-left at (xf.x, xf.y) in the canvas, scaled xf.s; anything off the canvas skipped
+  const s = xf.s, ox = xf.x, oy = xf.y, e = Math.min(1, s), ws = e / s, up = () => g.setTransform(dpr * s, 0, 0, -dpr * s, dpr * ox, dpr * (oy + H * s));
+  up(); g.beginPath(); g.setLineDash([]); g.lineCap = 'butt'; g.lineJoin = 'miter'; g.lineWidth = ws;
+  let w = 1, font = ''; const wst = [];
+  for (let i = 0, n = cmds.length; i < n; i++) {
+    const k = cmds[i];
+    switch (k[0]) {
+      case 'S': case 'f': case 'f*': case 'B': {
+        const b = k[2], e = 2 * w + 2;
+        if (b && (ox + b[2] * s < -e || ox + b[0] * s > CW + e || oy + (H - b[1]) * s < -e || oy + (H - b[3]) * s > CH + e)) break;
+        const t = k[0]; if (t === 'S') g.stroke(k[1]); else if (t === 'f') g.fill(k[1]); else if (t === 'f*') g.fill(k[1], 'evenodd'); else { g.fill(k[1]); g.stroke(k[1]); }
+        break;
+      }
+      case 'q': g.save(); wst.push(w); break;
+      case 'Q': g.restore(); if (wst.length) w = wst.pop(); font = ''; break;
+      case 'W': g.clip(k[1]); break;
+      case 'RG': g.strokeStyle = k[1]; break;
+      case 'rg': g.fillStyle = k[1]; break;
+      case 'w': w = k[1]; g.lineWidth = w * ws; break;
+      case 'J': g.lineCap = k[1]; break;
+      case 'j': g.lineJoin = k[1]; break;
+      case 'd': g.setLineDash(s === 1 ? k[1] : k[1].map(v => v * ws)); g.lineDashOffset = k[2] * ws; break;
+      case 'a': g.globalAlpha = k[1]; break;
+      case 'T': {                                     // text: placed by its anchor, drawn at its own size
+        const X = ox + k[3] * s, Y = oy + (H - k[4]) * s, z = k[6];
+        if (X > CW + 4 || X + k[2].length * z < -4 || Y < -4 || Y - z > CH + 4) break;
+        if (k[1] !== font) g.font = font = k[1];
+        g.setTransform(dpr * e, 0, 0, dpr * e, X * dpr, Y * dpr);
+        if (k[5]) { g.lineWidth = w; g.strokeText(k[2], 0, 0); } else g.fillText(k[2], 0, 0);
+        break;
+      }
+      case 'ET': up(); g.lineWidth = w * ws; break;
+    }
+  }
 }
 function segDist(px, py, x0, y0, x1, y1) {
   const dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy, t = l ? Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / l)) : 0;
@@ -2629,7 +2833,11 @@ function netHit(cp, touch) {                          // container point -> stat
   const r = NETRES; if (!r) return null;
   const X = cp.x + r.pad[0], Y = r.H - (cp.y + r.pad[1]), tol = touch ? 12 : 6;
   let best = null, bd = Infinity;
-  for (const mk of r.marks) { const d = (mk.h ? segDist(X, Y, mk.x - mk.nx * mk.h, mk.y - mk.ny * mk.h, mk.x + mk.nx * mk.h, mk.y + mk.ny * mk.h) : Math.hypot(mk.x - X, mk.y - Y)) - mk.r; if (d < bd) { bd = d; best = mk; } }
+  for (const mk of r.marks) {
+    let d = (mk.h ? segDist(X, Y, mk.x - mk.nx * mk.h, mk.y - mk.ny * mk.h, mk.x + mk.nx * mk.h, mk.y + mk.ny * mk.h) : Math.hypot(mk.x - X, mk.y - Y)) - mk.r;
+    if (mk.links) for (const l of mk.links) d = Math.min(d, segDist(X, Y, l[0], l[1], l[2], l[3]) - mk.r);   // a second marker or a join
+    if (d < bd) { bd = d; best = mk; }
+  }
   if (best && bd <= tol) return {type: 'station', crs: best.crs};
   for (const lb of r.labels || []) { const b = lb.box; if (X >= b[0] - 2 && X <= b[2] + 2 && Y >= b[1] - 2 && Y <= b[3] + 2) return {type: 'station', crs: lb.crs}; }
   let bc = null; bd = Infinity;
@@ -2669,7 +2877,6 @@ function buildNet() {
   } else NETLAYER.draw();
 }
 function restyle() { if (NETLAYER) NETLAYER.draw(); }
-function onZoom() { restyle(); }
 
 function chip(s) { return `<span class="chip" data-svc="${esc(s.id)}" style="--c:${esc(s.color)}"><i></i>${esc(s.name)}</span>`; }
 
@@ -3049,7 +3256,7 @@ async function load() {
 window.__SWR__ = {route, buildGraph, buildLegs, legBox, SERVICES, STN, ALL_CRS, pdfInput: () => pdfInput(),
   view: (lat, lon, z) => map.setView([lat, lon], z),
   liveMs: v => { LIVE_MS = v; }, layer: () => NETLAYER, netData: () => NET, netRes: () => NETRES, colours: on => setColours(on, false), openStation: crs => openStation(crs),
-  net: () => NETRES && {zoom: map.getZoom(), ms: +(NETLAYER._ms || 0).toFixed(2), split: (NETLAYER._split || []).map(v => +v.toFixed(1)), live: NETLAYER._live(), marks: NETRES.marks.length, labels: NETRES.labels.length, chains: NETRES.chains.length, kmax: KMAX, colours: COLOURS,
+  net: () => NETRES && {zoom: map.getZoom(), ms: +(NETLAYER._ms || 0).toFixed(2), split: (NETLAYER._split || []).map(v => +v.toFixed(1)), live: NETLAYER._ms <= LIVE_MS, marks: NETRES.marks.length, labels: NETRES.labels.length, chains: NETRES.chains.length, kmax: KMAX, colours: COLOURS,
     line: +NETRES.sty.line.toFixed(3), spacing: +NETRES.sty.spacing.toFixed(3), casing: +(NETRES.sty.casing || 0).toFixed(3), dot: +NETRES.sty.mMajor.toFixed(3), majorOnly: NETRES.sty.majorOnly, visN: NETRES.sty.visN || null},
   stationPoint: crs => { const mk = NETRES && NETRES.marks.find(m => m.crs === crs); return mk && {x: mk.x - NETRES.pad[0], y: NETRES.H - mk.y - NETRES.pad[1], r: mk.r}; }};
 main();
