@@ -402,8 +402,36 @@ function offsetLineVar(xy, d) {                     // offsetLine with its own o
    squares over the whole network, so a service keeps its place across every junction - lines peel off a bundle or join
    it without the others moving over - while every bundle stays as close to its track as that allows (short bundles
    barely tilt). Worked out once per network. */
-function chainBias(net) {
-  if (net.bias) return net.bias;
+/* On screen, in colour, zoomed out: a bundle shows only its N longest services (by the longest path each runs); the others
+   run hidden under the shown line nearest their own place and come out where they branch off, so a busy stretch reads as a
+   few lines rather than a broad ribbon. Services switched off in the legend take no place at all. */
+const NOHID = {has: () => false, key: ''};
+function svcLen(net) {
+  if (net.svcLen) return net.svcLen;
+  const L = new Map(), cl = c => {
+    if (c._L == null) { let t = 0; for (let i = 1; i < c.nodes.length; i++) t += Math.hypot(net.X[c.nodes[i]] - net.X[c.nodes[i - 1]], net.Y[c.nodes[i]] - net.Y[c.nodes[i - 1]]); c._L = t; }
+    return c._L;
+  };
+  for (const w of net.walks) { let t = 0; for (const tr of w.trav) t += cl(net.chains[tr.c]); L.set(w.s, Math.max(L.get(w.s) || 0, t)); }
+  return (net.svcLen = L);
+}
+function lanes(net, c, N, hid) {                     // the services shown on bundle c, and where every service sits (line spacings left of the middle)
+  const cache = net.laneCache || (net.laneCache = new Map()), key = c.id + '|' + N + '|' + hid.key;
+  let r = cache.get(key); if (r) return r;
+  const L = svcLen(net), cand = c.order.filter(s => !hid.has(s));
+  const top = new Set(cand.slice().sort((a, b) => (L.get(b) || 0) - (L.get(a) || 0) || a - b).slice(0, N));
+  const vis = cand.filter(s => top.has(s)), pos = new Map();
+  vis.forEach((s, j) => pos.set(s, (vis.length - 1) / 2 - j));
+  for (const s of cand) if (!top.has(s)) {           // hidden: under the nearest shown line
+    const i = c.order.indexOf(s); let best = null, bd = Infinity;
+    for (const v of vis) { const d = Math.abs(c.order.indexOf(v) - i); if (d < bd) { bd = d; best = v; } }
+    pos.set(s, best != null ? pos.get(best) : 0);
+  }
+  r = {vis, top, pos, k: vis.length}; cache.set(key, r); return r;
+}
+function chainBias(net, N = Infinity, hid = NOHID) {
+  const ck = N + '|' + hid.key, cache = net.biasCache || (net.biasCache = new Map());
+  if (cache.has(ck)) return cache.get(ck);
   const C = net.chains, n = 2 * C.length, rows = Array.from({length: n}, () => new Map()), g = new Float64Array(n);
   const add = (idx, coef, t, w) => {                 // one weighted residual: sum(coef * x[idx]) - t
     for (let a = 0; a < idx.length; a++) {
@@ -411,9 +439,9 @@ function chainBias(net) {
       for (let b = 0; b < idx.length; b++) rows[idx[a]].set(idx[b], (rows[idx[a]].get(idx[b]) || 0) + w * coef[a] * coef[b]);
     }
   };
-  const pos = (c, s) => (c.order.length - 1) / 2 - c.order.indexOf(s);
+  const pos = (c, s) => lanes(net, c, N, hid).pos.get(s), shown = (c, s) => lanes(net, c, N, hid).top.has(s);
   for (const w of net.walks) for (let i = 1; i < w.trav.length; i++) {
-    const ta = w.trav[i - 1], tb = w.trav[i], A = C[ta.c], B = C[tb.c]; if (A.fb || B.fb || A === B) continue;
+    const ta = w.trav[i - 1], tb = w.trav[i], A = C[ta.c], B = C[tb.c]; if (A.fb || B.fb || A === B || !shown(A, w.s) || !shown(B, w.s)) continue;
     const sa = ta.fwd ? 1 : -1, sb = tb.fwd ? 1 : -1;      // seen from the train, the line stays put: sa*(pos_A + x_A) = sb*(pos_B + x_B)
     add([2 * A.id + (ta.fwd ? 1 : 0), 2 * B.id + (tb.fwd ? 0 : 1)], [sa, -sb], sb * pos(B, w.s) - sa * pos(A, w.s), 1);
   }
@@ -428,8 +456,8 @@ function chainBias(net) {
     for (const [j, v] of rows[i]) { if (j === i) dii = v; else s -= v * x[j]; }
     x[i] = dii ? s / dii : 0;
   }
-  net.bias = C.map(c => { const lim = c.order.length / 2 + 4, cl = v => Math.max(-lim, Math.min(lim, v)); return [cl(x[2 * c.id]), cl(x[2 * c.id + 1])]; });
-  return net.bias;
+  const res = C.map(c => { const lim = c.order.length / 2 + 4, cl = v => Math.max(-lim, Math.min(lim, v)); return [cl(x[2 * c.id]), cl(x[2 * c.id + 1])]; });
+  cache.set(ck, res); return res;
 }
 function roundCorners(xy, r) {                       // soften corners sharper than ~20 degrees; same number of points
   const n = xy.length / 2; if (n < 3) return xy;
@@ -1040,7 +1068,9 @@ function renderFrame(ops, fr, ctx) {
 
   // SWR service bundles
   const geo = new Map(), half = new Map();
-  const fancy = isView && !sty.overview && sty.spacing > 0, bias = fancy ? chainBias(net) : null;   // on screen, every service in its own colour
+  const fancy = isView && !sty.overview && sty.spacing > 0;   // on screen, every service in its own colour
+  const visN = isView && sty.visN ? sty.visN : Infinity, hidS = ctx.hidden && ctx.hidden.size ? {has: s => ctx.hidden.has(s), key: [...ctx.hidden].sort((a, b) => a - b).join(',')} : NOHID;
+  const bias = fancy ? chainBias(net, visN, hidS) : null, lane = c => lanes(net, c, visN, hidS);
   const cullM = [fr.ext[0] - 26 * fr.mpp, fr.ext[1] - 26 * fr.mpp, fr.ext[2] + 26 * fr.mpp, fr.ext[3] + 26 * fr.mpp];
   for (const c of net.chains) {
     if (!c.bb) { const ns = c.nodes, q = new Array(ns.length * 2); for (let i = 0; i < ns.length; i++) { q[2 * i] = net.X[ns[i]]; q[2 * i + 1] = net.Y[ns[i]]; } c.bb = bbox(q); }
@@ -1056,7 +1086,7 @@ function renderFrame(ops, fr, ctx) {
       for (let i = 1; i < n; i++) { acc += Math.hypot(xy[2 * i] - xy[2 * i - 2], xy[2 * i + 1] - xy[2 * i - 1]); u[i] = acc; }
       for (let i = 1; i < n; i++) u[i] = acc ? u[i] / acc : 0;
       const oxy = offsetLineVar(xy, Array.from(u, f => (b[0] + (b[1] - b[0]) * f) * sty.spacing));
-      geo.set(c.id, {c, xy, lines, u, oxy}); half.set(c.id, k * sty.spacing / 2); continue;
+      geo.set(c.id, {c, xy, lines, u, oxy}); half.set(c.id, lane(c).k * sty.spacing / 2); continue;
     }
     c.order.forEach((si, j) => { const d = ((k - 1) / 2 - j) * sty.spacing; lines.set(si, d ? offsetLine(xy, d) : xy); });
     geo.set(c.id, {c, xy, lines}); half.set(c.id, isView && sty.overview ? sty.line / 2 + 0.5 : k * sty.spacing / 2);
@@ -1105,8 +1135,8 @@ function renderFrame(ops, fr, ctx) {
     for (const w of net.walks) {
       let run = [];
       for (const t of w.trav) {
-        const g = geo.get(t.c);
-        if (!g || g.c.fb) { if (run.length) emitRun(w.s, run, out); run = []; continue; }
+        const g = geo.get(t.c), show = g && !g.c.fb && !hidS.has(w.s) && (w.s === ctx.focus || lane(g.c).top.has(w.s));
+        if (!show) { if (run.length) emitRun(w.s, run, out); run = []; continue; }
         run.push(t);
       }
       if (run.length) emitRun(w.s, run, out);
@@ -1117,11 +1147,11 @@ function renderFrame(ops, fr, ctx) {
   function emitRun(s, run, out) {
     const spx = sty.spacing, V = [], SG = [];         // points of the track through the run (offset in/out, half-width of the bundle there) and the stretches between
     for (const t of run) {
-      const g = geo.get(t.c), c = g.c, xy = g.xy, u = g.u, n = xy.length / 2, b = bias[c.id], k = c.order.length;
-      const ps = (k - 1) / 2 - c.order.indexOf(s), sg = t.fwd ? 1 : -1;
+      const g = geo.get(t.c), c = g.c, xy = g.xy, u = g.u, n = xy.length / 2, b = bias[c.id], ln = lane(c);
+      const k = s === ctx.focus ? 1e6 : c.order.length, ps = ln.pos.get(s), sg = t.fwd ? 1 : -1;   // layers: smaller bundles under bigger, the picked service on top
       for (let q = 0; q < n; q++) {
         const i = t.fwd ? q : n - 1 - q, x = xy[2 * i], y = xy[2 * i + 1], bb = b[0] + (b[1] - b[0]) * u[i];
-        const d = (ps + bb) * spx * sg, hw = (k / 2 + Math.abs(bb) + 0.5) * spx, last = V[V.length - 1];
+        const d = (ps + bb) * spx * sg, hw = (ln.k / 2 + Math.abs(bb) + 0.5) * spx, last = V[V.length - 1];
         if (q === 0 && last) {
           if (Math.hypot(last.x - x, last.y - y) < 0.75) { last.dOut = d; last.hw = Math.max(last.hw, hw); continue; }   // a junction
           SG.push({k: Math.min(SG[SG.length - 1].k, k) - 0.5, link: true});                                               // a short link across a station
@@ -1342,8 +1372,9 @@ function renderFrame(ops, fr, ctx) {
     return best;
   };
   // stopping services the marker doesn't touch (a bay platform, a separate track): a short connector out to their line
+  const linkReach = Math.min(160, Math.max(6, 80 / fr.mpp));  // px: how far a connector may reach out (~50 m on the ground, within limits)
   function stationLinks(stop, segs, m, r, touching) {
-    const ax = m.x - m.nx * m.h, ay = m.y - m.ny * m.h, bx = m.x + m.nx * m.h, by = m.y + m.ny * m.h, out = [], RL = Math.max(24, 80 / fr.mpp);
+    const ax = m.x - m.nx * m.h, ay = m.y - m.ny * m.h, bx = m.x + m.nx * m.h, by = m.y + m.ny * m.h, out = [], RL = linkReach;
     for (const s of stop) {
       if (touching && touching.has(s)) continue;
       let best = null;
@@ -1359,8 +1390,8 @@ function renderFrame(ops, fr, ctx) {
   function fancyPill(crs, a, x, y) {                 // a station marker across the lines that pass it, wherever the bundle sits
     const b = a.cid != null ? bias[a.cid] : null; if (!a.dir || !b) return null;
     const tx = a.dir[0], ty = a.dir[1], nx = -ty, ny = tx, off = (b[0] + (b[1] - b[0]) * a.cu) * sty.spacing;
-    const ex = x + nx * off, ey = y + ny * off, R = (a.k + 2) * sty.spacing / 2 + Math.max(12, 45 / fr.mpp);
-    const stop = servedBy[crs] || new Set(), rel = new Set([...stop, ...(passedBy[crs] || [])]), near = drawnNear(rel, ex, ey, R + Math.max(24, 80 / fr.mpp));
+    const ex = x + nx * off, ey = y + ny * off, R = (lane(net.chains[a.cid]).k + 2) * sty.spacing / 2 + Math.max(4, 45 / fr.mpp);   // the bundle as shown, plus the easing
+    const stop = servedBy[crs] || new Set(), rel = new Set([...stop, ...(passedBy[crs] || [])]), near = drawnNear(rel, ex, ey, R + linkReach);
     const cut = l => {                                // where each line crosses the cross-section l px along the track from the station
       const cx = ex + tx * l, cy = ey + ty * l, hits = new Map();
       for (const g of near) {
@@ -1395,11 +1426,11 @@ function renderFrame(ops, fr, ctx) {
       else { h = a.dir && a.k > 1 ? (a.k - 1) * sty.spacing / 2 : 0; if (h > 0.4 * r) { nx = -a.dir[1]; ny = a.dir[0]; } else h = 0; }
       if (isView && sty.overview) {                   // one blue line: the dot on the nearest stretch of it that its services use
         let bd = Infinity, bq = null;
-        for (const g of drawnNear(servedBy[crs], x, y, Math.max(12, 45 / fr.mpp))) { const q = segPt(x, y, g[1], g[2], g[3], g[4]), d = Math.hypot(q[0] - x, q[1] - y); if (d < bd) { bd = d; bq = q; } }
+        for (const g of drawnNear(servedBy[crs], x, y, Math.max(4, 45 / fr.mpp))) { const q = segPt(x, y, g[1], g[2], g[3], g[4]), d = Math.hypot(q[0] - x, q[1] - y); if (d < bd) { bd = d; bq = q; } }
         if (bq) { x = bq[0]; y = bq[1]; }
       }
       if (isView) {                                   // and out to any stopping line it misses
-        const stop = servedBy[crs], near = fp ? fp.near : drawnNear(stop, x, y, Math.max(24, 80 / fr.mpp) + 10);
+        const stop = servedBy[crs], near = fp ? fp.near : drawnNear(stop, x, y, linkReach + 10);
         links = stationLinks(stop, near, {x, y, h, nx, ny}, r, fp && fp.touching);
       }
     } else r = !served ? sty.mMin * 0.75 : isView && ctx.focus != null ? m0 * 1.1 : Math.max(m0, bw);
@@ -2412,9 +2443,13 @@ const DOT_PX = 2.5;                                   // station dot radius, scr
 const SWR_BLUE = '#0099D5';
 // screen pixels by zoom level, in straight steps between the points given
 const BLUE_W = [[8, 1.5], [12, 2], [14, 2.4], [16, 2.8], [18, 3.4]];                     // the SWR-blue line
-const LINE_W = [[8, 1.1], [10, 1.4], [12, 1.8], [13, 2], [15, 2.4], [17, 3], [18, 3.4]];  // each service's own line
-const LINE_GAP = [[11, 0], [13, 1]];                                                     // white gap between lines side by side
-const BUNDLE_MAX = [[8, 12], [10, 20], [11, 26], [12, 38], [13, 60], [14, 1e4]];      // the widest a bundle may get; zoomed out, its lines close up to fit
+const LINE_W = [[8, 1.6], [10, 1.8], [12, 2], [15, 2.4], [17, 3], [18, 3.4]];           // each service's own line
+const LINE_GAP = [[8, 0.5], [11, 0.7], [13, 1]];                                         // white gap between lines side by side
+const BUNDLE_MAX = [[8, 8], [10, 12], [11, 16], [12, 22], [13, 34], [14, 1e4]];        // the widest a bundle may get; zoomed out, its lines close up to fit
+// zoomed out, a bundle shows only its longest services - below each zoom level here, at most this many side by side (all
+// from 16 in); the shorter ones run hidden underneath and show where they branch off
+const VIS_N = [[9, 1], [10, 2], [11, 3], [12, 4], [13, 5], [14, 7], [15, 10], [16, 13]];
+const visN = z => { for (const [zz, n] of VIS_N) if (z < zz) return n; return Infinity; };
 const DECLUTTER = [[8, 10], [10, 6]];                                                    // far out, a station gives way to a bigger one closer than this
 const ramp = (z, pts) => {
   if (z <= pts[0][0]) return pts[0][1];
@@ -2434,8 +2469,8 @@ function netStyle(z) {
   if (!COLOURS) return Object.assign(sty, {line: ramp(z, BLUE_W), spacing: 0, casing: 0, overview: SWR_BLUE});
   // lines touching (or just overlapping, so no hairline shows through) when the bundle has to close up; the white casing
   // fills the gaps and leaves a thin white edge along the outside of every bundle
-  const w = ramp(z, LINE_W), sp = Math.min(w + ramp(z, LINE_GAP), ramp(z, BUNDLE_MAX) / KMAX), line = Math.min(w, sp + 0.35);
-  return Object.assign(sty, {line, spacing: sp, casing: Math.max(sp, line + 0.8), overview: null});
+  const n = visN(z), w = ramp(z, LINE_W), sp = Math.min(w + ramp(z, LINE_GAP), ramp(z, BUNDLE_MAX) / Math.min(KMAX, n)), line = Math.min(w, sp + 0.35);
+  return Object.assign(sty, {line, spacing: sp, casing: Math.max(sp, line + 0.8), overview: null, visN: n});
 }
 const NetLayer = L.Layer.extend({
   onAdd(m) {
@@ -3015,7 +3050,7 @@ window.__SWR__ = {route, buildGraph, buildLegs, legBox, SERVICES, STN, ALL_CRS, 
   view: (lat, lon, z) => map.setView([lat, lon], z),
   liveMs: v => { LIVE_MS = v; }, layer: () => NETLAYER, netData: () => NET, netRes: () => NETRES, colours: on => setColours(on, false), openStation: crs => openStation(crs),
   net: () => NETRES && {zoom: map.getZoom(), ms: +(NETLAYER._ms || 0).toFixed(2), split: (NETLAYER._split || []).map(v => +v.toFixed(1)), live: NETLAYER._live(), marks: NETRES.marks.length, labels: NETRES.labels.length, chains: NETRES.chains.length, kmax: KMAX, colours: COLOURS,
-    line: +NETRES.sty.line.toFixed(3), spacing: +NETRES.sty.spacing.toFixed(3), casing: +(NETRES.sty.casing || 0).toFixed(3), dot: +NETRES.sty.mMajor.toFixed(3), majorOnly: NETRES.sty.majorOnly},
+    line: +NETRES.sty.line.toFixed(3), spacing: +NETRES.sty.spacing.toFixed(3), casing: +(NETRES.sty.casing || 0).toFixed(3), dot: +NETRES.sty.mMajor.toFixed(3), majorOnly: NETRES.sty.majorOnly, visN: NETRES.sty.visN || null},
   stationPoint: crs => { const mk = NETRES && NETRES.marks.find(m => m.crs === crs); return mk && {x: mk.x - NETRES.pad[0], y: NETRES.H - mk.y - NETRES.pad[1], r: mk.r}; }};
 main();
 }
